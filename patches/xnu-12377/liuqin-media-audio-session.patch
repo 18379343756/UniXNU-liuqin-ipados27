@@ -49,7 +49,7 @@ diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +				for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
 +					size_t slen = strlen(cur);
 +					if (strncmp(cur, lq_prefix, lq_key_len) == 0 &&
-+					    strstr(cur + lq_key_len, lq_lib) != NULL) {
++					    strnstr(cur + lq_key_len, lq_lib, slen - lq_key_len) != NULL) {
 +						lq_present = true;
 +						break;
 +					}
