@@ -145,7 +145,7 @@ jobs:
             UniXNU/build/liuqin-runtime-cache/gpuaddon.bin
             UniXNU/build/liuqin-runtime-cache/owner-trust.bundle
             UniXNU/build/liuqin-runtime-cache/appsync-signer
-          key: liuqin-runtime-v1-24A446-${{ hashFiles('device/patches/metal2vulkan*.patch', 'device/patches/unixnu/0004-*.patch') }}
+          key: liuqin-runtime-v2-24A446-${{ hashFiles('device/patches/metal2vulkan*.patch', 'device/patches/unixnu/0004-*.patch') }}
 
       - name: Install Rust 1.98.0 + rust-src (for AdrenoMetal bridge)
         if: ${{ (inputs.steps == 'full' || inputs.steps == '') && steps.runtime-cache.outputs.cache-hit != 'true' }}
@@ -341,12 +341,10 @@ jobs:
           if [ "${{ steps.runtime-cache.outputs.cache-hit }}" != "true" ]; then
             RT_DIR="out/liuqin/ipados-27.0.1-24A446/liuqin_ipados27/runtime"
             mkdir -p "$CACHE_DIR"
-            cp "$RT_DIR/gpuaddon.bin" "$CACHE_DIR/gpuaddon.bin"
-            if [ -f "$RT_DIR/appsync-owner-trust.bundle" ]; then
-              cp "$RT_DIR/appsync-owner-trust.bundle" "$CACHE_DIR/owner-trust.bundle"
-            else
-              cp "$RT_DIR/owner-trust.bundle" "$CACHE_DIR/owner-trust.bundle"
-            fi
+            FINAL_ADDON=$(python3 -c "import json; print(json.load(open('$RT_DIR/generated.json'))['gpu_addon'])")
+            FINAL_TRUST=$(python3 -c "import json; print(json.load(open('$RT_DIR/generated.json'))['trust_cache'])")
+            cp "$FINAL_ADDON" "$CACHE_DIR/gpuaddon.bin"
+            cp "$FINAL_TRUST" "$CACHE_DIR/owner-trust.bundle"
             if [ -d "$TREE_DIR/.cache/appsync-signer" ]; then
               rm -rf "$CACHE_DIR/appsync-signer"
               cp -R "$TREE_DIR/.cache/appsync-signer" "$CACHE_DIR/appsync-signer"
@@ -377,7 +375,7 @@ jobs:
             UniXNU/build/liuqin-runtime-cache/gpuaddon.bin
             UniXNU/build/liuqin-runtime-cache/owner-trust.bundle
             UniXNU/build/liuqin-runtime-cache/appsync-signer
-          key: liuqin-runtime-v1-24A446-${{ hashFiles('device/patches/metal2vulkan*.patch', 'device/patches/unixnu/0004-*.patch') }}
+          key: liuqin-runtime-v2-24A446-${{ hashFiles('device/patches/metal2vulkan*.patch', 'device/patches/unixnu/0004-*.patch') }}
 
       - name: Build boot.img
         id: bootimg

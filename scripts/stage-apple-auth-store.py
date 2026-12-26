@@ -166,7 +166,7 @@ def main() -> None:
         cdhashes.append(launchd_cdhash)
         addon_pairs.extend(['xpc', str(xpc_dir)])
     else:
-        print('warning: xpc/launchd.plist not found in input gpuaddon.bin; unixnu-anisetted LaunchDaemon plist not merged', file=sys.stderr)
+        raise SystemExit(f'xpc/launchd.plist not found in input gpuaddon.bin ({in_addon}); refusing to ship without unixnu-anisetted LaunchDaemon')
 
     subprocess.run([
         sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),

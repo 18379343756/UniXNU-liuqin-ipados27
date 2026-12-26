@@ -5,7 +5,7 @@ ad-hoc re-signed user application bundles (without overriding CS_PLATFORM_BINARY
 diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
 --- a/bsd/kern/kern_proc.c
 +++ b/bsd/kern/kern_proc.c
-@@ -3910,6 +3910,81 @@ csops_copy_token(void *start, size_t length, user_size_t usize, user_addr_t uadd
+@@ -3692,6 +3692,81 @@ csops_copy_token(const void *start, size_t length, user_size_t usize, user_addr_
  	return copyout(start, uaddr, length);
  }
  
@@ -85,9 +85,9 @@ diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
 +}
 +
  static int
- csops_internal(
- 	pid_t pid,
-@@ -3949,18 +4024,23 @@ csops_internal(
+ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken)
+ {
+@@ -3920,18 +3995,23 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  		}
  
  		void* osent = csblob_os_entitlements_get(blob);
@@ -121,7 +121,7 @@ diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
 -		kfree_data(start, length);
  		goto out;
  	}
-@@ -4121,6 +4201,8 @@ csops_internal(
+@@ -4097,6 +4177,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  		uint8_t fakeheader[8];
  		uint32_t idlen;
  		size_t length;
@@ -130,7 +130,7 @@ diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
  
  		/*
  		 * Make identity have a blob header to make it
-@@ -4134,7 +4216,8 @@ csops_internal(
+@@ -4110,7 +4192,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  		memset(fakeheader, 0, sizeof(fakeheader));
  
  		proc_lock(pt);
@@ -140,7 +140,7 @@ diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
  			proc_unlock(pt);
  			error = EINVAL;
  			break;
-@@ -4142,6 +4225,13 @@ csops_internal(
+@@ -4118,6 +4201,13 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  		identity = ops == CS_OPS_TEAMID ? csproc_get_teamid(pt) : cs_identity_get(pt);
  		proc_unlock(pt);
  
