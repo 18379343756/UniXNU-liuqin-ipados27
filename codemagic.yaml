@@ -163,10 +163,18 @@ workflows:
           if ! LIUQIN_ATH12K_SHARED="$WORK_ROOT/ath12k-shared" \
             LIUQIN_LINUX_ATH11K="$WORK_ROOT/linux-ath11k" \
             ./unixnu build kernel -D ../device; then
+            echo "=== Recent kernel/archive/prelink logs ==="
+            for f in $(find out/liuqin -path '*/logs/*.log' -type f 2>/dev/null | sort); do
+              if [ "$(basename "$f")" = "kernel-bootstrap.log" ]; then continue; fi
+              if grep -qiE "error:|Undefined symbols|FAILED|Traceback|fatal:|rejected" "$f" 2>/dev/null; then
+                echo "=== $f (tail) ==="
+                tail -n 60 "$f" || true
+              fi
+            done
             BOOTLOG=$(find out/liuqin -name 'kernel-bootstrap.log' | head -1 || true)
-            if [ -n "$BOOTLOG" ]; then
+            if [ -n "$BOOTLOG" ] && ! find out/liuqin -name 'kernel.log' -type f | grep -q .; then
               echo "=== kernel-bootstrap.log errors ==="
-              grep -niE "error:|fatal error|Error [0-9]|failed|undefined|not found|No such" "$BOOTLOG" | tail -n 80 || true
+              grep -niE "error:|fatal error|Error [0-9]|failed|undefined|not found|No such" "$BOOTLOG" | tail -n 50 || true
             fi
             exit 1
           fi
