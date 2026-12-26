@@ -1,6 +1,6 @@
 # AGENTS.md — UniXNU-liuqin
 
-Device repository for Xiaomi Pad 6 Pro (`liuqin`, SM8475, 12GB/512GB) following official UniXNU Format 2 (`UniXNU-sheng` architecture).
+Device repository for Xiaomi Pad 6 Pro (`liuqin`, SM8475, 8GB/128GB, CSOT `touch-fw=0`) following official UniXNU Format 2 (`UniXNU-sheng` architecture).
 
 ## Rules
 
