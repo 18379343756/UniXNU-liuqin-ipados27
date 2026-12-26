@@ -20,6 +20,9 @@ static char kLiuqinReqModeKey;
 static const double kLiuqinMaxBufDur = 1024.0 / 48000.0; // 0.0213333... s (1024 frames @ 48 kHz)
 
 typedef BOOL (*SetCatIMP)(id, SEL, NSString *, NSString *, NSUInteger, NSUInteger, NSError * __autoreleasing *);
+typedef BOOL (*SetCatModeOptIMP)(id, SEL, NSString *, NSString *, NSUInteger, NSError * __autoreleasing *);
+typedef BOOL (*SetCatOptIMP)(id, SEL, NSString *, NSUInteger, NSError * __autoreleasing *);
+typedef BOOL (*SetCatSimpleIMP)(id, SEL, NSString *, NSError * __autoreleasing *);
 typedef NSUInteger (*GetPolicyIMP)(id, SEL);
 typedef NSString * (*GetModeIMP)(id, SEL);
 typedef BOOL (*SetActOptIMP)(id, SEL, BOOL, NSUInteger, NSError * __autoreleasing *);
@@ -50,6 +53,9 @@ static void liuqinTryInstallHook(void) {
     }
 
     SEL selSet = @selector(setCategory:mode:routeSharingPolicy:options:error:);
+    SEL selSetModeOpt = @selector(setCategory:mode:options:error:);
+    SEL selSetOpt = @selector(setCategory:withOptions:error:);
+    SEL selSetSimple = @selector(setCategory:error:);
     SEL selGet = @selector(routeSharingPolicy);
     SEL selMode = @selector(mode);
     SEL selActOpt = @selector(setActive:withOptions:error:);
@@ -58,6 +64,9 @@ static void liuqinTryInstallHook(void) {
     SEL selGetBufDur = @selector(preferredIOBufferDuration);
 
     Method mSet = class_getInstanceMethod(cls, selSet);
+    Method mSetModeOpt = class_getInstanceMethod(cls, selSetModeOpt);
+    Method mSetOpt = class_getInstanceMethod(cls, selSetOpt);
+    Method mSetSimple = class_getInstanceMethod(cls, selSetSimple);
     Method mGet = class_getInstanceMethod(cls, selGet);
     Method mMode = class_getInstanceMethod(cls, selMode);
     Method mActOpt = class_getInstanceMethod(cls, selActOpt);
@@ -66,6 +75,9 @@ static void liuqinTryInstallHook(void) {
     Method mGetBufDur = class_getInstanceMethod(cls, selGetBufDur);
 
     static SetCatIMP origSet = NULL;
+    static SetCatModeOptIMP origSetModeOpt = NULL;
+    static SetCatOptIMP origSetOpt = NULL;
+    static SetCatSimpleIMP origSetSimple = NULL;
     static GetPolicyIMP origGet = NULL;
     static GetModeIMP origMode = NULL;
     static SetActOptIMP origActOpt = NULL;
@@ -107,6 +119,42 @@ static void liuqinTryInstallHook(void) {
             return ok;
         });
         method_setImplementation(mSet, newSet);
+    }
+
+    if (mSetModeOpt) {
+        origSetModeOpt = (SetCatModeOptIMP)method_getImplementation(mSetModeOpt);
+        IMP newSetModeOpt = imp_implementationWithBlock(^BOOL(id self, NSString *cat, NSString *mode, NSUInteger opts, NSError * __autoreleasing *outErr) {
+            BOOL ok = origSetModeOpt(self, selSetModeOpt, cat, mode, opts, outErr);
+            if (ok) {
+                liuqinClampBufDurIfNeeded(self, origGetBufDur, origSetBufDur, selGetBufDur, selSetBufDur);
+            }
+            return ok;
+        });
+        method_setImplementation(mSetModeOpt, newSetModeOpt);
+    }
+
+    if (mSetOpt) {
+        origSetOpt = (SetCatOptIMP)method_getImplementation(mSetOpt);
+        IMP newSetOpt = imp_implementationWithBlock(^BOOL(id self, NSString *cat, NSUInteger opts, NSError * __autoreleasing *outErr) {
+            BOOL ok = origSetOpt(self, selSetOpt, cat, opts, outErr);
+            if (ok) {
+                liuqinClampBufDurIfNeeded(self, origGetBufDur, origSetBufDur, selGetBufDur, selSetBufDur);
+            }
+            return ok;
+        });
+        method_setImplementation(mSetOpt, newSetOpt);
+    }
+
+    if (mSetSimple) {
+        origSetSimple = (SetCatSimpleIMP)method_getImplementation(mSetSimple);
+        IMP newSetSimple = imp_implementationWithBlock(^BOOL(id self, NSString *cat, NSError * __autoreleasing *outErr) {
+            BOOL ok = origSetSimple(self, selSetSimple, cat, outErr);
+            if (ok) {
+                liuqinClampBufDurIfNeeded(self, origGetBufDur, origSetBufDur, selGetBufDur, selSetBufDur);
+            }
+            return ok;
+        });
+        method_setImplementation(mSetSimple, newSetSimple);
     }
 
     if (mGet) {
@@ -156,16 +204,74 @@ static void liuqinTryInstallHook(void) {
     pthread_mutex_unlock(&gLiuqinHookMu);
 }
 
+static int gLiuqinClassicHookDone = 0;
+
+static void liuqinTryInstallClassicModeFix(void) {
+    pthread_mutex_lock(&gLiuqinHookMu);
+    if (gLiuqinClassicHookDone) {
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    Class appCls = objc_getClass("UIApplication");
+    if (!appCls) {
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    // Only apply to third-party iPad-capable apps (UIDeviceFamily contains 2) under
+    // /var/containers/Bundle/Application/ so iPhone-only compatibility apps stay intact.
+    NSBundle *mainBundle = [NSBundle mainBundle];
+    NSString *execPath = [mainBundle executablePath];
+    BOOL isThirdParty = execPath &&
+        ([execPath hasPrefix:@"/private/var/containers/Bundle/Application/"] ||
+         [execPath hasPrefix:@"/var/containers/Bundle/Application/"]);
+    id families = [mainBundle objectForInfoDictionaryKey:@"UIDeviceFamily"];
+    BOOL supportsPad = NO;
+    if ([families isKindOfClass:[NSArray class]]) {
+        for (id entry in (NSArray *)families) {
+            if ([entry respondsToSelector:@selector(intValue)] && [entry intValue] == 2) {
+                supportsPad = YES;
+                break;
+            }
+        }
+    }
+    if (!isThirdParty || !supportsPad) {
+        gLiuqinClassicHookDone = 1;
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    Method mIsClassic = class_getInstanceMethod(appCls, @selector(_isClassic));
+    if (mIsClassic) {
+        IMP noClassic = imp_implementationWithBlock(^BOOL(id self) {
+            (void)self;
+            return NO;
+        });
+        method_setImplementation(mIsClassic, noClassic);
+    }
+    Method mClassicMode = class_getInstanceMethod(appCls, @selector(_classicMode));
+    if (mClassicMode) {
+        IMP modeNone = imp_implementationWithBlock(^NSInteger(id self) {
+            (void)self;
+            return 0;
+        });
+        method_setImplementation(mClassicMode, modeNone);
+    }
+    gLiuqinClassicHookDone = 1;
+    os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: disabled UIApplication classic mode for iPad app %@", [mainBundle bundleIdentifier]);
+    pthread_mutex_unlock(&gLiuqinHookMu);
+}
+
 static void liuqinOnImageAdded(const struct mach_header *mh, intptr_t slide) {
     (void)mh;
     (void)slide;
     if (!gLiuqinHookDone) liuqinTryInstallHook();
+    if (!gLiuqinClassicHookDone) liuqinTryInstallClassicModeFix();
 }
 
 __attribute__((constructor))
 static void liuqinAudioSessionInit(void) {
     liuqinTryInstallHook();
-    if (!gLiuqinHookDone) {
+    liuqinTryInstallClassicModeFix();
+    if (!gLiuqinHookDone || !gLiuqinClassicHookDone) {
         _dyld_register_func_for_add_image(liuqinOnImageAdded);
     }
 }

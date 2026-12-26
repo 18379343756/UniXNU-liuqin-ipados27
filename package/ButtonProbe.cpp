@@ -37,10 +37,13 @@ struct armcpu_sleep_board {
 static_assert(sizeof(armcpu_sleep_board) == 56u, "armcpu_sleep_board ABI mismatch");
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *board) __attribute__((weak_import));
+extern "C" void armcpu_sleep_psci_control(int enable, uint32_t power_state) __attribute__((weak_import));
+extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));
 extern "C" int sheng_buttons_sleep_check(void);
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" volatile int32_t native_backlight_stats[8] __attribute__((weak_import));
+extern "C" volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -254,9 +257,10 @@ void buttonsThread(void *, wait_result_t) {
     static ls_state_t gSleepState;
     unsigned psleep = 0;
     if (PE_parse_boot_argn("platform-sleep", &psleep, sizeof psleep) && psleep == 1) {
-        unsigned wifiWow = 0, wifiAspm = 0;
+        unsigned wifiWow = 0, wifiAspm = 0, usbAllowSleep = 0;
         PE_parse_boot_argn("wifi-wow", &wifiWow, sizeof wifiWow);
         PE_parse_boot_argn("wifi-aspm", &wifiAspm, sizeof wifiAspm);
+        PE_parse_boot_argn("usb-allow-sleep", &usbAllowSleep, sizeof usbAllowSleep);
         const bool enableWifiWake = (wifiWow != 0) || ((wifiAspm & 4u) != 0);
         static const uint32_t kWakeSpisPower[1] = { 513u };              // SPMI arbiter (PMIC PON power key)
         static const uint32_t kWakeSpisWifi[3]  = { 513u, 172u, 173u };  // + PCIe0 SPI 140/141 (QCA6490 MSI)
@@ -266,6 +270,19 @@ void buttonsThread(void *, wait_result_t) {
         // M2/M3 keeps SS_F_OBSERVE: GIC already masks TLMM INTID 240, so zero TLMM writes are needed.
         ls_init(&gSleepState, io, SS_F_OBSERVE, sheng_buttons_sleep_check);
         if (enableWifiWake) ls_enable_wifi_wake(&gSleepState, 172u, 173u);
+        if (usbAllowSleep == 0) {
+            ls_set_usb_active(&gSleepState, []() -> int {
+                return (&native_charger_stats && native_charger_stats[0] > 0) ? 1 : 0;
+            });
+        }
+        // Default PSCI CPU_SUSPEND to core-level wait (0x40000004): cluster collapse (0x41000044)
+        // resets SM8475/SM8550 to fastboot when USB or Qualcomm hypervisor state is active.
+        uint32_t psciState = 0x40000004u;
+        PE_parse_boot_argn("platform-sleep-psci", &psciState, sizeof psciState);
+        if (&armcpu_sleep_psci_control) {
+            armcpu_sleep_psci_control(psciState != 0u ? 1 : 0, psciState);
+        }
+        // Ping Qualcomm's 30 s hypervisor watchdog every 10 s while sleeping.
         static struct armcpu_sleep_board kBoard = {
             []() {
                 ls_prepare(&gSleepState);
@@ -289,7 +306,11 @@ void buttonsThread(void *, wait_result_t) {
                 native_sleep_board_stats[9] = gSleepState.stray_restore;
                 __asm__ volatile("dsb sy" ::: "memory");
             },
-            kWakeSpisPower, 1u, nullptr, 0u
+            kWakeSpisPower, 1u,
+            []() {
+                if (&boot_reset_watchdog_ping) boot_reset_watchdog_ping();
+            },
+            10u
         };
         if (enableWifiWake) {
             kBoard.wake_spis = kWakeSpisWifi;
@@ -299,9 +320,11 @@ void buttonsThread(void *, wait_result_t) {
             int rc = armcpu_sleep_register(&kBoard);
             native_sleep_board_stats[0] = (rc == 0) ? 1u : (uint32_t)(0x80000000u | (uint32_t)rc);
             if (enableWifiWake) {
-                IOLog("liuqin-sleep: register wake_spis={513,172,173} wifi_wow=1 obs=1 rc=%d\n", rc);
+                IOLog("liuqin-sleep: register wake_spis={513,172,173} wifi_wow=1 psci=0x%x tick=10s usb_guard=%u obs=1 rc=%d\n",
+                      psciState, usbAllowSleep == 0 ? 1u : 0u, rc);
             } else {
-                IOLog("liuqin-sleep: register wake_spis={513} obs=1 rc=%d\n", rc);
+                IOLog("liuqin-sleep: register wake_spis={513} psci=0x%x tick=10s usb_guard=%u obs=1 rc=%d\n",
+                      psciState, usbAllowSleep == 0 ? 1u : 0u, rc);
             }
         } else {
             native_sleep_board_stats[0] = 0x800000ffu;

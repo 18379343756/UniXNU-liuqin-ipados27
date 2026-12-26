@@ -914,23 +914,25 @@ extern "C" void sheng_display_standby_probe(void) {
     st->active = true;
     IOLockUnlock(st->lock);
 
-    // Allocate 32-bit identity-mapped CMD DMA buffer and worker thread whenever disp-standby >= 1
-    // so runtime sysctl kern.unixnu_disp_standby can switch 1 <-> 2 <-> 3 cleanly if DMA succeeded.
-    if (allocateDmaBuffer(st)) {
-        thread_t thread = nullptr;
-        if (kernel_thread_start(standbyWorkerThread, st, &thread) == KERN_SUCCESS) {
-            thread_deallocate(thread);
-            st->workerStarted = true;
-            st->audit.stage = 3;
-        } else {
+    // Allocate 32-bit identity-mapped CMD DMA buffer and worker thread only when disp-standby >= 1
+    // (pure dpu-vblank=1 hardware VSync IRQ mode does not touch DSI CMD DMA or low-bank scratch memory).
+    if (mode >= SHENG_DISP_MODE_AUDIT) {
+        if (allocateDmaBuffer(st)) {
+            thread_t thread = nullptr;
+            if (kernel_thread_start(standbyWorkerThread, st, &thread) == KERN_SUCCESS) {
+                thread_deallocate(thread);
+                st->workerStarted = true;
+                st->audit.stage = 3;
+            } else {
+                st->mode = SHENG_DISP_MODE_AUDIT;
+                st->audit.last_err = -6;
+            }
+        } else if (mode >= SHENG_DISP_MODE_SOFT) {
+            // Safe fallback: stay read-only audit if no 32-bit low-bank DMA page is available.
             st->mode = SHENG_DISP_MODE_AUDIT;
-            st->audit.last_err = -6;
+            st->audit.last_err = -5;
+            IOLog("sheng disp standby: 32-bit MDSS DMA buffer unavailable, falling back to audit mode=1\n");
         }
-    } else if (mode >= SHENG_DISP_MODE_SOFT) {
-        // Safe fallback: stay read-only audit if no 32-bit low-bank DMA page is available.
-        st->mode = SHENG_DISP_MODE_AUDIT;
-        st->audit.last_err = -5;
-        IOLog("sheng disp standby: 32-bit MDSS DMA buffer unavailable, falling back to audit mode=1\n");
     }
 
     if ((vblankEn != 0u || dpLevel >= 3u) && &armcpu_spi_attach && st->mdss.va && st->mdp.va) {

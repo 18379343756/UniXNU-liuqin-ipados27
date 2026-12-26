@@ -30,3 +30,6 @@ liuqin-trustcache-rt-pad.patch
 liuqin-bindfs-stable-fsid-uuid.patch
 iokit-platform-serial-string.patch
 liuqin-slpi-sensors-bridge.patch
+liuqin-image4-txm-stub.patch
+apple-auth-store-inject.patch
+csops-entitlements-teamid.patch

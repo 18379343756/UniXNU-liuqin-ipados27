@@ -1,7 +1,7 @@
 diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c	2026-12-22 22:51:00
 +++ b/bsd/kern/kern_exec.c	2026-12-22 22:51:00
-@@ -6925,6 +6925,28 @@
+@@ -6993,6 +6993,28 @@
  		}
  	}
  
@@ -44,7 +44,7 @@ diff -ruN a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
 diff -ruN a/security/mac_base.c b/security/mac_base.c
 --- a/security/mac_base.c	2026-12-22 22:51:00
 +++ b/security/mac_base.c	2026-12-22 22:51:00
-@@ -1645,6 +1645,24 @@
+@@ -1681,6 +1681,24 @@
  			}
  		}
  	}

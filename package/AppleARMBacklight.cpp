@@ -545,7 +545,15 @@ class ShengBacklight : public IOService {
     void publishFirst() {
         published = true;
         const int32_t read = native_backlight_stats[3] > 0 ? native_backlight_stats[3] : native_backlight_stats[4];
-        level = to = target = read > 0 ? (uint32_t)read : kMaxLevel / 2;
+        uint32_t initLevel = read > 0 ? (uint32_t)read : kMaxLevel / 2;
+        uint32_t initCap = 1024;
+        if (PE_parse_boot_argn("backlight-init", &initCap, sizeof initCap)) {
+            if (initCap > kMaxLevel) initCap = kMaxLevel;
+            if (initCap > 0) initLevel = initCap;
+        } else if (initLevel > initCap) {
+            initLevel = initCap;
+        }
+        level = to = target = initLevel;
         // CoreBrightness finds the backlight by backlight-control = true and takes it for the built-in display's only when
         // IOObjectConformsTo(service, "AppleARMBacklight") holds (CBDisplayContaineriOS findBacklight). Only for the built-in display
         // does CoreBrightness start the libEDR server (com.apple.libEDR.Notification) that QuartzCore's IOMFBServer sends to
@@ -567,8 +575,11 @@ class ShengBacklight : public IOService {
               native_backlight_stats[0], level, native_backlight_stats[3],
               (unsigned)native_backlight_stats[7], native_backlight_stats[9],
               engine[0].blEnKnown ? (int)engine[0].blEnWritten : -1, (unsigned)engine[0].blEnInit);
-        // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
-        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) || __atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE)) setLevel(level);
+        // Apply immediately when lid/blanked before publish, or when boot brightness was capped below ABL's raw level.
+        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) || __atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) ||
+            (read > 0 && level != (uint32_t)read)) {
+            setLevel(level);
+        }
     }
 public:
     bool startBacklight(const bool usable[2]) {

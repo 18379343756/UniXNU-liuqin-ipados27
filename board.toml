@@ -243,10 +243,11 @@ kernel_args = [
   "board-clock=3",
   "vsync=120",
   "vsync-fixed=1",
+  "dpu-vblank=1",
   "ca-triple-buffer=1",
   "ca-free-wakeup=1",
-  "armcpu-self-ipi=1",
-  "armcpu-edge=1",
+  "vc-text=1",
+  "reboot-fastboot=1",
   "data-persist=2",
   "disable-watchdogd=1",
   "lite=1",
@@ -270,7 +271,7 @@ bluetooth_tool = "scripts/build-bluetooth-userspace.py"
 bluetooth_target = "ios27"
 
 [payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
-FORCE_SOFTWARE_RENDERER = "0"
+FORCE_SOFTWARE_RENDERER = "1"
 CI_ENABLE_METAL_GPU = "0"
 
 [payload.adt]
@@ -297,11 +298,16 @@ unique_chip_id = "required"
 
 [adt.product.string]
 model = "J820AP"
+"artwork-device-idiom" = "pad"
 artwork-display-gamut = "sRGB"
 "product-name" = "Xiaomi Pad 6 Pro"
 "product-description" = "Xiaomi Pad 6 Pro"
 
 [adt.product.u32]
+# Match iPad17,3 (J820AP) modern iPad screen class (2420 @2x) so MobileGestalt/FrontBoard
+# do not fall back to legacy 4:3 Classic Mode letterboxing on third-party universal iPad apps.
+"artwork-device-subtype" = 2420
+"artwork-scale-factor" = 2
 thin-bezel = 1
 
 [adt.defaults.u32]
