@@ -6857,7 +6857,15 @@ hook_MGCopyAnswer(CFStringRef key)
 			}
 		}
 	}
-	return MGCopyAnswer(key);
+	CFTypeRef ans = MGCopyAnswer(key);
+	if (ans == NULL && key != NULL) {
+		char kbuf[64];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    strcmp(kbuf, "HardwarePlatform") == 0) {
+			return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("t8142"));
+		}
+	}
+	return ans;
 }
 
 static Boolean
@@ -6922,9 +6930,27 @@ hook_mi_check_caps(id self, SEL _cmd, id caps, id options, NSError *__autoreleas
 	return orig_mi_check_caps != NULL ? orig_mi_check_caps(self, _cmd, caps, options, error) : nil;
 }
 
+static id (*orig_ams_hardware_platform)(id, SEL);
+static id
+hook_ams_hardware_platform(id self, SEL _cmd)
+{
+	id res = (orig_ams_hardware_platform != NULL) ? orig_ams_hardware_platform(self, _cmd) : nil;
+	if ([res isKindOfClass:[NSString class]] && [(NSString *)res length] > 0) {
+		return res;
+	}
+	return @"t8142";
+}
+
 static void
 install_store_compat_mg_hooks(void)
 {
+	static bool ams_hw_done = false;
+	if (!__atomic_load_n(&ams_hw_done, __ATOMIC_ACQUIRE) && objc_getClass("AMSDevice") != Nil) {
+		if (rw_hook_method("AMSDevice", "hardwarePlatform", true,
+		    (IMP)hook_ams_hardware_platform, (IMP *)&orig_ams_hardware_platform)) {
+			__atomic_store_n(&ams_hw_done, true, __ATOMIC_RELEASE);
+		}
+	}
 	if (!g_is_appstore && !g_is_appstored && !g_is_installd) {
 		return;
 	}

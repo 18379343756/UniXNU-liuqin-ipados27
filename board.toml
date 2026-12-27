@@ -181,7 +181,7 @@ dtb_node = [
 
 [payload]
 volume = "LIUQINESP"
-size_mib = 160
+size_mib = 176
 timeout = 1
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 loader = "firmware"

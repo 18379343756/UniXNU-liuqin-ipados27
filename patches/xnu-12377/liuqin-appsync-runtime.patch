@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8597,6 +8597,153 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8597,6 +8597,158 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
  	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
  	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
@@ -154,4 +154,10 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	}
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
- 	native_ls_store_drop(p, scratch);
+-	native_ls_store_drop(p, scratch);
++	extern int liuqin_ls_store_is_populated(void) __attribute__((weak_import));
++	uint32_t ls_reset = 0;
++	PE_parse_boot_argn("ls-reset", &ls_reset, sizeof(ls_reset));
++	if (ls_reset || !liuqin_ls_store_is_populated || !liuqin_ls_store_is_populated()) {
++		native_ls_store_drop(p, scratch);
++	}

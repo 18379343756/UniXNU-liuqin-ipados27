@@ -128,7 +128,30 @@ def main() -> None:
     ], check=True)
     daemon_cdhash = cdhash_of(daemon)
 
-    cdhashes = [dylib_cdhash, audio_sess_cdhash, daemon_cdhash]
+    sapd_bin = libexec_dir / 'unixnu-sapd'
+    subprocess.run([
+        sys.executable, str(AAS_ROOT / 'sapd/scripts/build-sapd.py'),
+        '--cache-dir', str(cache_dir / 'unicorn-ios'),
+        '--output', str(sapd_bin),
+        '--pagesize', str(args.pagesize),
+        '--sign',
+    ], check=True)
+    sapd_cdhash = cdhash_of(sapd_bin)
+
+    fp_engines_dir = libexec_dir / 'unixnu-fp-engines'
+    fp_engines_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run([
+        sys.executable, str(AAS_ROOT / 'sapd/scripts/fetch-aoskit.py'),
+        '--cache-dir', str(cache_dir / 'aoskit'),
+        '--output', str(fp_engines_dir),
+    ], check=True)
+    subprocess.run([
+        sys.executable, str(AAS_ROOT / 'sapd/scripts/fetch-fp-engines.py'),
+        '--cache-dir', str(cache_dir / 'fp-engines'),
+        '--output', str(fp_engines_dir),
+    ], check=True)
+
+    cdhashes = [dylib_cdhash, audio_sess_cdhash, daemon_cdhash, sapd_cdhash]
     addon_pairs = [
         'apple-auth-store/lib', str(compat_out / 'lib'),
         'apple-auth-store/libexec', str(libexec_dir),
@@ -138,9 +161,11 @@ def main() -> None:
     launchd_cdhash = None
     if raw_launchd is not None:
         merged = plistlib.loads(raw_launchd)
+        launch_daemons = merged.setdefault('LaunchDaemons', {})
         job_plist = AAS_ROOT / 'anisetted/org.unixnu.anisetted.plist'
-        job = plistlib.loads(job_plist.read_bytes())
-        merged.setdefault('LaunchDaemons', {})['/System/Library/LaunchDaemons/org.unixnu.anisetted.plist'] = job
+        launch_daemons['/System/Library/LaunchDaemons/org.unixnu.anisetted.plist'] = plistlib.loads(job_plist.read_bytes())
+        sapd_plist = AAS_ROOT / 'sapd/org.unixnu.sapd.plist'
+        launch_daemons['/System/Library/LaunchDaemons/org.unixnu.sapd.plist'] = plistlib.loads(sapd_plist.read_bytes())
         # Sync iconservicesagent software-renderer env even when reusing cached runtime gpuaddon.bin.
         icon_key = '/System/Library/LaunchDaemons/com.apple.iconservices.iconservicesagent.plist'
         icon_job = merged.get('LaunchDaemons', {}).get(icon_key)
@@ -187,6 +212,7 @@ def main() -> None:
             'libunixnu_apple_auth_store.dylib': dylib_cdhash,
             'LiuqinAudioSession.dylib': audio_sess_cdhash,
             'unixnu-anisetted': daemon_cdhash,
+            'unixnu-sapd': sapd_cdhash,
             **({'xpc/launchd.plist': launchd_cdhash} if launchd_cdhash else {}),
         },
         'out_addon': str(out_addon),
