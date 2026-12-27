@@ -237,6 +237,7 @@ kernel_args = [
   "usb=1",
   "adsp=2",
   "battery=1",
+  "charge-thermal-remove=1",
   "audio=5",
   "wifi=1",
   "bluetooth=1",
