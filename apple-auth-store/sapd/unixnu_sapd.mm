@@ -1956,6 +1956,22 @@ static void handle_client(int cfd) {
     }
 }
 
+extern "C" int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+
+static void raise_self_jetsam_limit(void) {
+    struct {
+        int32_t memlimit_active;
+        uint32_t memlimit_active_attr;
+        int32_t memlimit_inactive;
+        uint32_t memlimit_inactive_attr;
+    } props = { 256, 0u, 256, 0u };
+    pid_t self = getpid();
+    int rc_props = memorystatus_control(7u /* MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES */, self, 0u, &props, sizeof(props));
+    int rc_task = (rc_props != 0) ? memorystatus_control(6u /* MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT */, self, 256u, NULL, 0u) : 0;
+    os_log_error(g_log, "unixnu-sapd: raise_self_jetsam_limit(256MB) props_rc=%d task_rc=%d errno=%d",
+                 rc_props, rc_task, (rc_props != 0 || rc_task != 0) ? errno : 0);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -1967,6 +1983,7 @@ int main(int argc, char **argv) {
     (void)sigaction(SIGINT, &sa_term, NULL);
 
     g_log = os_log_create("org.unixnu.fuxi.sapd", "daemon");
+    raise_self_jetsam_limit();
     g_sap.eng.lib_dir = "/private/var/db/unixnu-auth/fp-engines";
     g_sap.eng.fallback_lib_dir = "/usr/libexec/unixnu-fp-engines";
     g_nac.lib_dir = "/private/var/db/unixnu-auth/fp-engines";
