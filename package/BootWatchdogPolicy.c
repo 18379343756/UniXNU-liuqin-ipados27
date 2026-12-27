@@ -25,9 +25,9 @@ static const char policy_tail[]="</dict></plist>\n";
 // iCloud, App Store, and Passbook/AuthKit flows work with libunixnu_apple_auth_store.dylib + unixnu-anisetted.
 static const char lite_jobs[]=
  "com.apple.CommCenter,com.apple.locationd,"
- // Live Build #7 respawn/HID storms on liuqin: lskdd respawned at 1 Hz (PID 641 in 5 min), fskitd failed (-536870911),
- // aonsensed crash-looped, and thermalmonitord cycled backboardd IOHID every 5 s (IOHIDEventSystemClientIsUnresponsive=1).
- "com.apple.lskdd,com.apple.filesystems.fskitd,com.apple.aonsensed,com.apple.thermalmonitord,"
+ // Live Build #7/8 tuning: disable fskitd (-536870911 loop) and aonsensed (no Apple AON hardware);
+ // keep com.apple.thermalmonitord and com.apple.lskdd enabled so SystemConfiguration/IOKit quiesce and Settings/Wi-Fi stay healthy.
+ "com.apple.filesystems.fskitd,com.apple.aonsensed,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"

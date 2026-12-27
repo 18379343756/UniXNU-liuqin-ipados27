@@ -3,11 +3,9 @@ mirrors it with the serial console. DarwinBoot reports a graphics console, so wi
 draws the boot progress bar. v_display stays set for a later display driver.
 Once WindowServer presents its first frame (NativeLegacyDisplay calls vc_console_mirror_disable()),
 both mirroring and direct VC_CONS_OPS framebuffer text writes stop so kernel prints no longer overlay the desktop.
-To avoid 20.7 MB uncached framebuffer memmove stalls in vc_scroll_up() on 1800x2880 (180 rows at 8x16),
-newlines wrap back to the top with VT100 home+clear ("\033[H\033[2J") after 150 lines.
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -137,6 +137,37 @@
+@@ -137,6 +137,20 @@
  SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
  #endif
  
@@ -15,7 +13,6 @@ newlines wrap back to the top with VT100 home+clear ("\033[H\033[2J") after 150 
 +extern bool console_mirror;
 +bool console_mirror = false;
 +static bool vc_console_fb_quiet = false;
-+static uint32_t vc_fb_lines = 0;
 +
 +/* Called by NativeLegacyDisplay on first WindowServer frame so boot text stops overlaying the desktop. */
 +extern void vc_console_mirror_disable(void);
@@ -26,43 +23,19 @@ newlines wrap back to the top with VT100 home+clear ("\033[H\033[2J") after 150 
 +	vc_console_fb_quiet = true;
 +}
 +
-+static void
-+vc_fb_putc_wrapped(char c, bool poll)
-+{
-+	if (c == '\n' && console_mirror && !vc_console_fb_quiet) {
-+		if (++vc_fb_lines >= 150) {
-+			static const char clear_seq[] = "\033[H\033[2J";
-+			vc_fb_lines = 0;
-+			for (size_t i = 0; i < sizeof(clear_seq) - 1; i++) {
-+				cons_ops[VC_CONS_OPS].putc(clear_seq[i], poll);
-+			}
-+			return;
-+		}
-+	}
-+	cons_ops[VC_CONS_OPS].putc(c, poll);
-+}
-+
  LCK_GRP_DECLARE(console_lck_grp, "console");
  
  /* If the NMI string is entered into the console, the system will enter the debugger. */
-@@ -263,6 +294,22 @@
+@@ -263,6 +277,14 @@
  	}
  
 -	cons_ops[idx].putc(c, poll);
-+	if (idx == VC_CONS_OPS) {
-+		if (!vc_console_fb_quiet) {
-+			vc_fb_putc_wrapped(c, poll);
-+		}
-+	} else {
++	if (!(vc_console_fb_quiet && idx == VC_CONS_OPS)) {
 +		cons_ops[idx].putc(c, poll);
 +	}
 +	if (console_mirror) {
 +		uint32_t other = (idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS);
-+		if (other == VC_CONS_OPS) {
-+			if (!vc_console_fb_quiet) {
-+				vc_fb_putc_wrapped(c, poll);
-+			}
-+		} else {
++		if (!(vc_console_fb_quiet && other == VC_CONS_OPS)) {
 +			cons_ops[other].putc(c, poll);
 +		}
 +	}
