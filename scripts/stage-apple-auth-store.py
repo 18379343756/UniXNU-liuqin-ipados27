@@ -173,6 +173,18 @@ def main() -> None:
             icon_env = icon_job.setdefault('EnvironmentVariables', {})
             icon_env['FORCE_SOFTWARE_RENDERER'] = '1'
             icon_env['CI_ENABLE_METAL_GPU'] = '0'
+        # Prevent mid-purchase Jetsam highwater kills on appstored when present in launchd.plist.
+        appstored_key = '/System/Library/LaunchDaemons/com.apple.appstored.plist'
+        appstored_job = merged.get('LaunchDaemons', {}).get(appstored_key)
+        if isinstance(appstored_job, dict):
+            jetsam = appstored_job.get('JetsamProperties')
+            if isinstance(jetsam, dict):
+                for jkey in ('ActiveHardMemoryLimit', 'ActiveSoftMemoryLimit', 'MemoryLimit'):
+                    cur_lim = jetsam.get(jkey)
+                    if isinstance(cur_lim, int) and 0 < cur_lim < 256:
+                        jetsam[jkey] = 256
+                if 'ActiveHardMemoryLimit' not in jetsam and 'MemoryLimit' not in jetsam:
+                    jetsam['ActiveHardMemoryLimit'] = 256
         xpc_dir = work / 'xpc'
         xpc_dir.mkdir(parents=True, exist_ok=True)
         dst_plist = xpc_dir / 'launchd.plist'

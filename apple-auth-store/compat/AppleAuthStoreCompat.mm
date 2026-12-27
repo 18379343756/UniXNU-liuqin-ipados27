@@ -85,6 +85,7 @@ static char g_proc[64] = "unknown";
 static NSString *g_storefront = nil;
 static bool g_is_appstore = false;
 static bool g_is_appstored = false;
+static bool g_is_payment_angel = false;
 static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
@@ -2211,12 +2212,12 @@ rw_aa_should_skip_absinthe_ex(bool anisette_enabled, bool has_completion, bool n
 }
 
 /*
- * 23G90 ind directly invokes -[AAAbsintheSigner signatureForData:completion:]
- * behind a semaphore (0x10001eba4..0x10001ed9c) instead of going through
- * AAURLSessionContext, and cleanly skips attaching an Absinthe header when
- * sig == nil (0x10001ed68: cbz x1, 0x10001ed9c). When no loopback NAC bridge
- * is active, short-circuiting local Absinthe in ind avoids in-process NAC
- * _KxmB0CKvgWt -42184 / AAError -4403 errors.
+ * Preferences, appleaccountd, accountsd, and ind invoke
+ * -[AAAbsintheSigner signatureForData:completion:] (either directly or via
+ * AAURLSessionContext). When no external loopback nac_signer.conf bridge is
+ * active, route all NAC-signer processes through on-device unixnu-sapd
+ * (/absinthe-sign) off the main thread and cleanly return nil if sapd is
+ * unavailable, never falling through to broken in-process _KxmB0CKvgWt (-42184).
  */
 static inline __attribute__((unused)) bool
 rw_aa_absinthe_signer_should_skip_local(
@@ -2225,7 +2226,7 @@ rw_aa_absinthe_signer_should_skip_local(
     bool has_completion,
     bool nac_bridge_active)
 {
-	if (proc == NULL || strcmp(proc, "ind") != 0) {
+	if (!rw_proc_wants_nac_signer_hooks(proc)) {
 		return false;
 	}
 	return rw_aa_should_skip_absinthe_ex(anisette_enabled, has_completion, nac_bridge_active);
@@ -6858,6 +6859,31 @@ hook_MGCopyAnswer(CFStringRef key)
 		}
 	}
 	CFTypeRef ans = MGCopyAnswer(key);
+	if (ans != NULL && g_is_preferences && key != NULL) {
+		char kbuf[64];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    strcmp(kbuf, "DiskUsage") == 0 &&
+		    CFGetTypeID(ans) == CFDictionaryGetTypeID()) {
+			NSDictionary *origDict = (__bridge NSDictionary *)ans;
+			id totalDiskObj = origDict[@"TotalDiskCapacity"];
+			id totalDataObj = origDict[@"TotalDataCapacity"];
+			id totalSysObj = origDict[@"TotalSystemCapacity"];
+			if ([totalDiskObj isKindOfClass:[NSNumber class]] &&
+			    [totalDataObj isKindOfClass:[NSNumber class]]) {
+				unsigned long long diskCap = [totalDiskObj unsignedLongLongValue];
+				unsigned long long dataCap = [totalDataObj unsignedLongLongValue];
+				unsigned long long sysCap = [totalSysObj isKindOfClass:[NSNumber class]]
+				    ? [totalSysObj unsignedLongLongValue] : 0ULL;
+				if (dataCap > 0ULL && diskCap > 0ULL && diskCap < dataCap) {
+					unsigned long long fixedDiskCap = dataCap + (sysCap > 0ULL ? sysCap : diskCap);
+					NSMutableDictionary *mut = [origDict mutableCopy];
+					mut[@"TotalDiskCapacity"] = @(fixedDiskCap);
+					CFRelease(ans);
+					return (__bridge_retained CFTypeRef)mut;
+				}
+			}
+		}
+	}
 	if (ans == NULL && key != NULL) {
 		char kbuf[64];
 		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
@@ -10261,6 +10287,11 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			@autoreleasepool {
 				NSData *sapdSig = unixnu_sapd_absinthe_sign(bodyCopy);
+				if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					unsigned long slen = [sapdSig isKindOfClass:[NSData class]] ? (unsigned long)sapdSig.length : 0UL;
+					rw_log("unixnu_auth[%s]: AAAbsintheSigner via sapd (in_len=%zu sig_len=%lu)\n",
+					    g_proc, in_len, slen);
+				}
 				cb(sapdSig, nil);
 			}
 		});
@@ -10295,8 +10326,10 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
  * poison header X-MMe-Nas-E: -42184. Caller's completion block_invoke_2 (0x1b950de68) calls
  * dispatch_sync(self->_signingQueue, ...), so invoke completion(nil, nil) asynchronously to
  * guarantee zero deadlock while cleanly omitting X-MMe-Nas-E.
- * When loopback nac_signer.conf bridge is explicitly active in Preferences/appleaccountd,
- * allow execution to proceed into hooked -[AAAbsintheSigner signatureForData:completion:].
+ * When either loopback nac_signer.conf bridge or on-device unixnu-sapd is available in
+ * Preferences/appleaccountd/accountsd/ind, allow execution to proceed into hooked
+ * -[AAAbsintheSigner signatureForData:completion:] (which signs off the main thread via
+ * unixnu-sapd and returns nil instead of falling through to _KxmB0CKvgWt on failure).
  */
 static void (*orig_aa_absinthe_hdrs)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
 static uint32_t g_aa_absinthe_log_cnt = 0;
@@ -10305,12 +10338,22 @@ static void
 hook_aa_absinthe_hdrs(id self, SEL _cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
 {
 	bool nac_bridge_active = false;
+	bool sapd_active = false;
 	if (rw_proc_wants_nac_signer_hooks(g_proc)) {
 		rw_nac_signer_conf_t nac_conf;
 		rw_read_cached_nac_conf(&nac_conf);
 		nac_bridge_active = nac_conf.bridge_enabled;
+		if (!nac_bridge_active &&
+		    !rw_cb_is_open(&g_sapd_nac_cb_mu, &g_sapd_nac_cb) &&
+		    !rw_cb_is_open(&g_sapd_port_mu, &g_sapd_port_cb)) {
+			/* Never probe loopback sockets synchronously on the main thread;
+			 * hooked AAAbsintheSigner dispatches unixnu_sapd_absinthe_sign()
+			 * asynchronously and returns nil (never -42184) if sapd is down. */
+			sapd_active = rw_is_main_thread() ? true : rw_sapd_probe_ready();
+		}
 	}
-	if (rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil, nac_bridge_active)) {
+	if (rw_aa_should_skip_absinthe_ex(rw_anisette_configured_url() != nil, completion != nil,
+	        nac_bridge_active || sapd_active)) {
 		if (__atomic_fetch_add(&g_aa_absinthe_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
 			rw_log("unixnu_auth[%s]: AAURLSessionContext skip local Absinthe (omit X-MMe-Nas-E)\n",
 			    g_proc);
@@ -15637,6 +15680,251 @@ static volatile uint32_t g_late_image_epoch = 0;
 static volatile int g_late_retry_armed = 0;
 static __thread int t_in_bundle_rehook = 0;
 
+/*
+ * Non-SEP LocalAuthentication & AMSBiometrics fallback for App Store purchase
+ * confirmation sheets (ServicesPaymentAngel / appstored / AppStore / storekitd).
+ *
+ * On boards without Apple SEP hardware, LAContext ACMCreate fails with
+ * com.apple.LocalAuthentication Code=-10 ("ACMCreate failed: -5"), causing
+ * ServicesPaymentAngel's confirmation sheet to stall indefinitely on the blue
+ * checkmark state. We NEVER forge biometric success; instead we report
+ * biometry unavailable (LABiometryTypeNone / LAErrorBiometryNotAvailable = -6 /
+ * AMSBiometricsTypeNone) so Apple's built-in password / non-biometric purchase
+ * confirmation flow runs cleanly and completes back to appstored.
+ */
+static const NSInteger kRwLAPolicyBiometrics = 1;
+static const NSInteger kRwLAPolicyBiometricsOrWatch = 4;
+static const NSInteger kRwLAPolicyCompanion = 5;
+static const NSInteger kRwLAPolicyBiometricsOrCompanion = 6;
+static const NSInteger kRwLAErrorBiometryNotAvailable = -6;
+static const NSInteger kRwLAErrorAcmFailure = -10;
+
+static inline bool
+rw_la_policy_is_biometric_only(NSInteger policy)
+{
+	return policy == kRwLAPolicyBiometrics ||
+	       policy == kRwLAPolicyBiometricsOrWatch ||
+	       policy == kRwLAPolicyCompanion ||
+	       policy == kRwLAPolicyBiometricsOrCompanion;
+}
+
+static NSError *
+rw_la_biometry_unavailable_error(void)
+{
+	return [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+	                           code:kRwLAErrorBiometryNotAvailable
+	                       userInfo:@{
+		NSLocalizedDescriptionKey: @"Biometry is not available on this device."
+	}];
+}
+
+static bool
+rw_la_error_is_acm_failure(NSError *err)
+{
+	if (err == nil) {
+		return false;
+	}
+	return [err.domain isEqualToString:@"com.apple.LocalAuthentication"] &&
+	       err.code == kRwLAErrorAcmFailure;
+}
+
+static NSInteger (*orig_la_biometry_type)(id, SEL);
+static NSInteger
+hook_la_biometry_type(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 0; /* LABiometryTypeNone */
+}
+
+static BOOL (*orig_la_can_eval)(id, SEL, NSInteger, NSError *__autoreleasing *);
+static uint32_t g_la_fallback_log_cnt = 0;
+static BOOL
+hook_la_can_eval(id self, SEL _cmd, NSInteger policy, NSError *__autoreleasing *error)
+{
+	if (rw_la_policy_is_biometric_only(policy)) {
+		if (error != NULL) {
+			*error = rw_la_biometry_unavailable_error();
+		}
+		if (__atomic_fetch_add(&g_la_fallback_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("unixnu_auth[%s]: LAContext canEvaluatePolicy(%ld) -> NO (biometry unavailable on non-SEP)\n",
+			    g_proc, (long)policy);
+		}
+		return NO;
+	}
+	BOOL (*orig_fn)(id, SEL, NSInteger, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_la_can_eval, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		if (error != NULL) {
+			*error = rw_la_biometry_unavailable_error();
+		}
+		return NO;
+	}
+	NSError *__autoreleasing localErr = nil;
+	BOOL ok = orig_fn(self, _cmd, policy, &localErr);
+	if (!ok && rw_la_error_is_acm_failure(localErr)) {
+		if (__atomic_fetch_add(&g_la_fallback_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("unixnu_auth[%s]: LAContext canEvaluatePolicy(%ld) ACM -10 -> LAErrorBiometryNotAvailable (-6)\n",
+			    g_proc, (long)policy);
+		}
+		localErr = rw_la_biometry_unavailable_error();
+	}
+	if (error != NULL) {
+		*error = localErr;
+	}
+	return ok;
+}
+
+static void (*orig_la_eval_reason)(id, SEL, NSInteger, id, void (^)(BOOL, NSError *));
+static void
+hook_la_eval_reason(id self, SEL _cmd, NSInteger policy, id localizedReason, void (^reply)(BOOL, NSError *))
+{
+	if (rw_la_policy_is_biometric_only(policy)) {
+		if (__atomic_fetch_add(&g_la_fallback_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("unixnu_auth[%s]: LAContext evaluatePolicy(%ld, reason) -> biometry unavailable (-6)\n",
+			    g_proc, (long)policy);
+		}
+		if (reply != nil) {
+			void (^cb)(BOOL, NSError *) = [reply copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(NO, rw_la_biometry_unavailable_error());
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, NSInteger, id, void (^)(BOOL, NSError *)) =
+	    __atomic_load_n(&orig_la_eval_reason, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		if (reply != nil) {
+			void (^cb)(BOOL, NSError *) = [reply copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(NO, rw_la_biometry_unavailable_error());
+			});
+		}
+		return;
+	}
+	void (^cb)(BOOL, NSError *) = reply != nil ? [reply copy] : nil;
+	orig_fn(self, _cmd, policy, localizedReason, ^(BOOL success, NSError *err) {
+		if (!success && rw_la_error_is_acm_failure(err)) {
+			err = rw_la_biometry_unavailable_error();
+		}
+		if (cb != nil) {
+			cb(success, err);
+		}
+	});
+}
+
+static void (*orig_la_eval_options)(id, SEL, NSInteger, id, void (^)(NSDictionary *, NSError *));
+static void
+hook_la_eval_options(id self, SEL _cmd, NSInteger policy, id options, void (^reply)(NSDictionary *, NSError *))
+{
+	if (rw_la_policy_is_biometric_only(policy)) {
+		if (__atomic_fetch_add(&g_la_fallback_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+			rw_log("unixnu_auth[%s]: LAContext evaluatePolicy(%ld, options) -> biometry unavailable (-6)\n",
+			    g_proc, (long)policy);
+		}
+		if (reply != nil) {
+			void (^cb)(NSDictionary *, NSError *) = [reply copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(nil, rw_la_biometry_unavailable_error());
+			});
+		}
+		return;
+	}
+	void (*orig_fn)(id, SEL, NSInteger, id, void (^)(NSDictionary *, NSError *)) =
+	    __atomic_load_n(&orig_la_eval_options, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		if (reply != nil) {
+			void (^cb)(NSDictionary *, NSError *) = [reply copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(nil, rw_la_biometry_unavailable_error());
+			});
+		}
+		return;
+	}
+	void (^cb)(NSDictionary *, NSError *) = reply != nil ? [reply copy] : nil;
+	orig_fn(self, _cmd, policy, options, ^(NSDictionary *res, NSError *err) {
+		if (res == nil && rw_la_error_is_acm_failure(err)) {
+			err = rw_la_biometry_unavailable_error();
+		}
+		if (cb != nil) {
+			cb(res, err);
+		}
+	});
+}
+
+static NSInteger (*orig_ams_bio_type)(id, SEL);
+static NSInteger hook_ams_bio_type(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
+static NSInteger (*orig_ams_bio_dev_state)(id, SEL);
+static NSInteger hook_ams_bio_dev_state(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
+static BOOL (*orig_ams_bio_avail_acct)(id, SEL, id);
+static BOOL hook_ams_bio_avail_acct(id self, SEL _cmd, id acct) { (void)self; (void)_cmd; (void)acct; return NO; }
+static BOOL (*orig_ams_bio_id_valid)(id, SEL);
+static BOOL hook_ams_bio_id_valid(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
+static NSInteger (*orig_ams_bio_state_acct)(id, SEL, id);
+static NSInteger hook_ams_bio_state_acct(id self, SEL _cmd, id acct) { (void)self; (void)_cmd; (void)acct; return 0; }
+static BOOL (*orig_ams_bio_action_acct)(id, SEL, NSInteger, id);
+static BOOL hook_ams_bio_action_acct(id self, SEL _cmd, NSInteger action, id acct) { (void)self; (void)_cmd; (void)action; (void)acct; return NO; }
+static BOOL (*orig_ams_bio_action_type)(id, SEL, NSInteger);
+static BOOL hook_ams_bio_action_type(id self, SEL _cmd, NSInteger action) { (void)self; (void)_cmd; (void)action; return NO; }
+
+static void
+install_non_sep_biometrics_hooks(void)
+{
+	if (!(g_is_store_proc || g_is_payment_angel)) {
+		return;
+	}
+	static int hw_checked = 0;
+	static bool is_non_sep = false;
+	if (!hw_checked) {
+		hw_checked = 1;
+		is_non_sep = (rw_fp_probe_apple_hw_iokit() == RW_FP_HW_PROBE_ABSENT);
+	}
+	if (!is_non_sep) {
+		return;
+	}
+	static bool done_la = false;
+	static bool done_ams_bio = false;
+	if (!done_la && objc_getClass("LAContext") != Nil) {
+		done_la = true;
+		int hooked = 0;
+		hooked += rw_hook_method("LAContext", "biometryType", false,
+		    (IMP)hook_la_biometry_type, (IMP *)&orig_la_biometry_type) ? 1 : 0;
+		hooked += rw_hook_method("LAContext", "canEvaluatePolicy:error:", false,
+		    (IMP)hook_la_can_eval, (IMP *)&orig_la_can_eval) ? 1 : 0;
+		hooked += rw_hook_method("LAContext", "evaluatePolicy:localizedReason:reply:", false,
+		    (IMP)hook_la_eval_reason, (IMP *)&orig_la_eval_reason) ? 1 : 0;
+		hooked += rw_hook_method("LAContext", "evaluatePolicy:options:reply:", false,
+		    (IMP)hook_la_eval_options, (IMP *)&orig_la_eval_options) ? 1 : 0;
+		if (hooked > 0) {
+			rw_log("unixnu_auth[%s]: non-SEP LAContext password-fallback hooks armed (%d)\n",
+			    g_proc, hooked);
+		}
+	}
+	if (!done_ams_bio && objc_getClass("AMSBiometrics") != Nil) {
+		done_ams_bio = true;
+		int hooked = 0;
+		hooked += rw_hook_method("AMSBiometrics", "type", true,
+		    (IMP)hook_ams_bio_type, (IMP *)&orig_ams_bio_type) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "deviceState", true,
+		    (IMP)hook_ams_bio_dev_state, (IMP *)&orig_ams_bio_dev_state) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "isAvailableForAccount:", true,
+		    (IMP)hook_ams_bio_avail_acct, (IMP *)&orig_ams_bio_avail_acct) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "isIdentityMapValid", true,
+		    (IMP)hook_ams_bio_id_valid, (IMP *)&orig_ams_bio_id_valid) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "stateForAccount:", true,
+		    (IMP)hook_ams_bio_state_acct, (IMP *)&orig_ams_bio_state_acct) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "isActionSupported:withAccount:", true,
+		    (IMP)hook_ams_bio_action_acct, (IMP *)&orig_ams_bio_action_acct) ? 1 : 0;
+		hooked += rw_hook_method("AMSBiometrics", "isActionSupportedForType:", true,
+		    (IMP)hook_ams_bio_action_type, (IMP *)&orig_ams_bio_action_type) ? 1 : 0;
+		if (hooked > 0) {
+			rw_log("unixnu_auth[%s]: non-SEP AMSBiometrics password-fallback hooks armed (%d)\n",
+			    g_proc, hooked);
+		}
+	}
+}
+
 static void
 rw_install_all_objc_hooks(void)
 {
@@ -15662,6 +15950,7 @@ rw_install_all_objc_hooks(void)
 	install_store_hooks();
 	install_anisette_hooks();
 	install_appstored_download_hooks();
+	install_non_sep_biometrics_hooks();
 	if (g_is_appstore &&
 	    __atomic_load_n(&g_store_ams_done, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_store_rp_done, __ATOMIC_ACQUIRE) != 0 &&
@@ -15913,6 +16202,7 @@ unixnu_apple_auth_store_init(void)
 
 	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
 	g_is_appstored = (strcmp(g_proc, "appstored") == 0);
+	g_is_payment_angel = (strcmp(g_proc, "ServicesPaymentAngel") == 0);
 	if (g_is_appstored) {
 		rw_store_log_reset_on_boot();
 	}

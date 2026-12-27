@@ -258,13 +258,17 @@ class ShengBattery : public IOPMPowerSource {
         in.max_level = maxLevel;
         ShengCtOutput out = {};
         sheng_ct_step(&thermal, &in, &out);
-        // If ADSP is still stuck at its boot thermal cap (e.g. 2000000 uA) while we want
-        // level 0, ensure prop 10 = 0 is queued even if write_due already fired earlier.
+        // If ADSP is still stuck at its boot thermal/FCC cap (e.g. 2000000 uA) while we want
+        // full 67W charging, ensure both prop 10 (thermal level) and prop 12 (FCC uA) are written.
         const bool liftNeeded = s.external && out.thermal_level == 0u &&
             ((bm.valid >> BmThermalLevel) & 1u) && bm.value[BmThermalLevel] > 0 &&
             bm.value[BmThermalLevel] < 6000000 && bm.thermal_acked != 0;
-        if (out.write_due || liftNeeded) {
+        const bool fccLiftNeeded = s.external && out.fcc_ua >= 6000000u &&
+            ((bm.valid >> BmChargeCurrent) & 1u) && bm.value[BmChargeCurrent] > 0 &&
+            bm.value[BmChargeCurrent] < 6000000 && bm.fcc_acked != out.fcc_ua;
+        if (out.write_due || liftNeeded || fccLiftNeeded) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
+            sheng_battmgr_set_fcc_ua(&bm, out.fcc_ua);
             if (thermalRemoveEnabled) {
                 sheng_battmgr_set_thermal_remove(&bm, s.external ? 1 : 0);
             }
@@ -308,12 +312,12 @@ class ShengBattery : public IOPMPowerSource {
                   bm.thermal_sets, bm.thermal_result, fccMa);
         }
         const uint64_t tsig = sig ^ ((uint64_t)(uint32_t)(s.current_ma / 50) << 49) ^
-                              ((uint64_t)(bm.thermal_sets & 0xffu) << 56) ^
+                              ((uint64_t)((bm.thermal_sets + bm.fcc_sets) & 0xffu) << 56) ^
                               ((uint64_t)(uint32_t)(powerMax & 0xff) << 1) ^
                               ((uint64_t)(thermalRemoveEnabled ? 1u : 0u) << 3);
         if (peakUpdated || tsig != lastTelemetrySig) {
             lastTelemetrySig = tsig;
-            if (OSDictionary *tel = OSDictionary::withCapacity(16)) {
+            if (OSDictionary *tel = OSDictionary::withCapacity(18)) {
                 const auto put = [&](const char *k, int64_t v) {
                     OSNumber *n = OSNumber::withNumber((unsigned long long)(int32_t)v, 32);
                     if (n) { tel->setObject(k, n); n->release(); }
@@ -326,6 +330,8 @@ class ShengBattery : public IOPMPowerSource {
                 put("CurrentMa", s.current_ma);
                 put("PeakChargeMa", peakChargeMa);
                 put("FccMa", (int64_t)fccMa);
+                put("FccSets", bm.fcc_sets);
+                put("FccResult", bm.fcc_result);
                 put("ThermalRemove", thermalRemoveEnabled ? 1 : 0);
                 put("ThermalLevel", thermalLvl);
                 put("ThermalSets", bm.thermal_sets);

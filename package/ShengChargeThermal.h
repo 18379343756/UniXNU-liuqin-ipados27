@@ -115,60 +115,60 @@ typedef struct {
     uint8_t write_due;          /* 1 if ADSP properties should be updated */
 } ShengCtOutput;
 
-/* [MONITOR-BAT] hysteresis table. */
+/* [MONITOR-BAT] hysteresis table (full 67W below 50 C, stepping down cleanly at >= 50 C). */
 static const ShengCtMonitorStep kShengCtMonitorBat[SHENG_CT_MONITOR_LEVELS] SHENG_CT_RO_CONST = {
-    { 33000, 31000,  300u },
-    { 34000, 33000,  700u },
-    { 35000, 34000,  700u },
-    { 37000, 35000,  800u },
-    { 38500, 37000,  900u },
-    { 39000, 38500, 1000u },
-    { 39500, 39300, 1000u },
-    { 41000, 40000, 1100u },
-    { 42000, 41000, 1300u },
-    { 43000, 42000, 1400u },
-    { 44500, 43000, 1400u },
-    { 45000, 44500, 1500u },
+    { 50000, 48000,  300u },
+    { 50300, 48500,  700u },
+    { 50600, 49000,  700u },
+    { 51000, 49500,  800u },
+    { 51300, 50000,  900u },
+    { 51600, 50300, 1000u },
+    { 52000, 50600, 1000u },
+    { 52400, 51000, 1100u },
+    { 52800, 51500, 1300u },
+    { 53200, 52000, 1400u },
+    { 53600, 52500, 1400u },
+    { 54000, 53000, 1500u },
 };
 
-/* [SIC-BAT] table (9 tiers, clamped to 13400 mA for liuqin single-cell 67W). */
+/* [SIC-BAT] table (9 tiers, full 13.4 A below 50 C, stepping down cleanly at >= 50 C). */
 static const ShengCtSicStep kShengCtSicNormal[SHENG_CT_SIC_NORMAL_LEVELS] SHENG_CT_RO_CONST = {
     { 15000, 14000,     0,        0,      0, 0, 13400u, 13400u },
-    { 33500, 29000, 34700,        0,      0, 0, 13400u, 13400u },
-    { 35500, 34500, 36000, 10650000, 670000, 0, 13400u,  7300u },
-    { 38500, 37500, 39200, 10650000, 670000, 0, 13400u,  7100u },
-    { 39500, 39000, 40000, 10650000, 670000, 0, 13400u,  5000u },
-    { 40500, 39700, 43000, 10650000, 670000, 0, 10000u,  4000u },
-    { 44000, 43500, 44000, 10650000, 670000, 0,  1000u,  1000u },
-    { 45000, 44500, 45000, 10650000, 670000, 0,   500u,   500u },
-    { 45500, 45000, 45500, 10650000, 670000, 0,   300u,   300u },
+    { 45000, 42000, 46000,        0,      0, 0, 13400u, 13400u },
+    { 48000, 46500, 49000,        0,      0, 0, 13400u, 13400u },
+    { 50000, 48500, 50200, 10650000, 670000, 0, 10000u,  7000u },
+    { 50500, 49500, 50800, 10650000, 670000, 0,  7000u,  5000u },
+    { 51000, 50000, 51500, 10650000, 670000, 0,  5000u,  3000u },
+    { 52000, 51000, 52000, 10650000, 670000, 0,  1000u,  1000u },
+    { 53000, 52000, 53000, 10650000, 670000, 0,   500u,   500u },
+    { 54000, 53000, 54000, 10650000, 670000, 0,   300u,   300u },
 };
 
-/* [CHG-ONLY-SIC-BAT] table (9 tiers, clamped to 13400 mA for liuqin single-cell 67W). */
+/* [CHG-ONLY-SIC-BAT] table (9 tiers, full 13.4 A below 50 C, stepping down cleanly at >= 50 C). */
 static const ShengCtSicStep kShengCtSicChgOnly[SHENG_CT_SIC_CHGONLY_LEVELS] SHENG_CT_RO_CONST = {
     { 15000, 14000,     0,        0,      0, 0, 13400u, 13400u },
-    { 33500, 29000, 34500,        0,      0, 0, 13400u, 13400u },
-    { 35500, 34500, 37100, 10650000, 670000, 0, 13400u,  7300u },
-    { 38500, 37500, 39200, 10650000, 670000, 0, 12000u,  7100u },
-    { 39500, 39000, 40000, 10650000, 670000, 0,  6900u,  3500u },
-    { 40500, 39700, 42800, 10650000, 670000, 0,  3600u,  3600u },
-    { 44000, 43500, 44000, 10650000, 670000, 0,  1000u,  1000u },
-    { 45000, 44500, 45000, 10650000, 670000, 0,   500u,   500u },
-    { 45500, 45000, 45500, 10650000, 670000, 0,   300u,   300u },
+    { 45000, 42000, 46000,        0,      0, 0, 13400u, 13400u },
+    { 48000, 46500, 49000,        0,      0, 0, 13400u, 13400u },
+    { 50000, 48500, 50200, 10650000, 670000, 0, 10000u,  7000u },
+    { 50500, 49500, 50800, 10650000, 670000, 0,  7000u,  4000u },
+    { 51000, 50000, 51500, 10650000, 670000, 0,  4000u,  2500u },
+    { 52000, 51000, 52000, 10650000, 670000, 0,  1000u,  1000u },
+    { 53000, 52000, 53000, 10650000, 670000, 0,   500u,   500u },
+    { 54000, 53000, 54000, 10650000, 670000, 0,   300u,   300u },
 };
 
-/* [TGAME-SIC-BAT] table (10 tiers, clamped to 13400 mA for liuqin single-cell 67W). */
+/* [TGAME-SIC-BAT] table (10 tiers, full 13.4 A below 50 C, stepping down cleanly at >= 50 C). */
 static const ShengCtSicStep kShengCtSicTgame[SHENG_CT_SIC_TGAME_LEVELS] SHENG_CT_RO_CONST = {
     { 15000, 14000,     0,        0,      0, 0, 13400u, 13400u },
-    { 28000, 25000,     0,        0,      0, 0, 13400u, 13400u },
-    { 30000, 29000,     0,        0,      0, 0, 13400u, 13400u },
-    { 34000, 32500, 35500,        0,      0, 0, 13400u, 13400u },
-    { 36000, 35000, 37500, 10650000, 670000, 0, 13400u, 13400u },
-    { 38000, 37500, 39000, 10650000, 670000, 0, 13400u,  1000u },
-    { 41000, 40000, 42500, 10650000, 670000, 0,  4000u,  2500u },
-    { 45500, 44500, 45500, 10650000, 670000, 0,  2800u,  2000u },
-    { 46500, 46000, 46500, 10650000, 670000, 0,  2000u,  1000u },
-    { 47000, 46700, 47000,  6650000, 670000, 0,   500u,   500u },
+    { 35000, 32000,     0,        0,      0, 0, 13400u, 13400u },
+    { 42000, 40000,     0,        0,      0, 0, 13400u, 13400u },
+    { 46000, 44000, 47000,        0,      0, 0, 13400u, 13400u },
+    { 48000, 46500, 49000,        0,      0, 0, 13400u, 13400u },
+    { 50000, 48500, 50200, 10650000, 670000, 0,  8000u,  5000u },
+    { 50800, 49800, 51000, 10650000, 670000, 0,  5000u,  2500u },
+    { 51500, 50500, 51800, 10650000, 670000, 0,  2500u,  1500u },
+    { 52500, 51500, 52500, 10650000, 670000, 0,  1000u,   500u },
+    { 53500, 52500, 53500,  6650000, 670000, 0,   500u,   300u },
 };
 
 static inline void sheng_ct_init(ShengChargeThermal *st)
@@ -267,11 +267,11 @@ static inline int sheng_ct_hyst_sic(uint16_t *flags, const ShengCtSicStep *table
     return -1;
 }
 
-/* Pack JEITA backstop on raw battery_mc (45/46/47 C with 1.5 C hysteresis). */
+/* Pack JEITA backstop on raw battery_mc (50/51/52 C with 1.5 C hysteresis). */
 static inline uint8_t sheng_ct_update_jeita(uint8_t cur_tier, int32_t battery_mc)
 {
-    static const int32_t kTrig[3] SHENG_CT_RO_CONST = { 45000, 46000, 47000 };
-    static const int32_t kClr[3]  SHENG_CT_RO_CONST = { 43500, 44500, 45500 };
+    static const int32_t kTrig[3] SHENG_CT_RO_CONST = { 50000, 51000, 52000 };
+    static const int32_t kClr[3]  SHENG_CT_RO_CONST = { 48500, 49500, 50500 };
     if (battery_mc == SHENG_CT_TEMP_NONE) return 0u;
     uint8_t tier = 0u;
     for (unsigned i = 0; i < 3u; ++i) {
@@ -350,12 +350,9 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     }
 
     /* 1. [MONITOR-BAT] -> BATT_CHG_CTRL_LIM (prop 10).
-     * When board skin NTCs are unmapped (sensor_fallback == 1), st->virtual_mc is raw
-     * battery pack temperature (~5 C warmer than chassis skin during 67W charging).
-     * Apply a 5 C skin offset so normal pack temps (< 38 C) stay at level 0 (full 67W),
-     * while raw battery_mc JEITA backstops (45/46/47 C) below remain untouched. */
-    const int32_t mon_temp_mc = st->sensor_fallback ? (st->virtual_mc - 5000) : st->virtual_mc;
-    const int mon_idx = sheng_ct_hyst_monitor(&st->monitor_flags, mon_temp_mc);
+     * Tables are calibrated directly to the 50 C battery temperature ceiling: full 67W
+     * (level 0, 13.4 A) below 50 C, stepping down cleanly at >= 50 C. */
+    const int mon_idx = sheng_ct_hyst_monitor(&st->monitor_flags, st->virtual_mc);
     uint32_t max_lvl = (in->max_level >= 1u && in->max_level <= SHENG_CT_MAX_THERMAL_LEVEL)
                        ? in->max_level : SHENG_CT_MAX_THERMAL_LEVEL;
     uint32_t level = 0u;
