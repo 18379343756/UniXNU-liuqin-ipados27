@@ -181,10 +181,12 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  return error;
 }
 
+int liuqin_ls_store_is_populated(void);
 int liuqin_ls_store_is_populated(void) {
  static const char *const bases[] = {
   "/private/var/mobile/Containers/Data/InternalDaemon",
   "/private/var/containers/Data/InternalDaemon",
+  "/private/var/containers/Data/System",
  };
  static const char ls_pfx[] = "com.apple.LaunchServices-";
  static const char ls_sfx[] = ".csstore";
