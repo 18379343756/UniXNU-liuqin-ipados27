@@ -80,8 +80,7 @@ workflows:
           fi
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$PATH"
           echo "PATH=$PATH" >> "$CM_ENV"
-          if ( [ ! -f "$CACHE_ROOT/runtime-m52/gpuaddon.bin" ] || [ ! -f "$CACHE_ROOT/runtime-m52/owner-trust.bundle" ] ) && \
-             ( [ ! -f "$CACHE_ROOT/runtime-m51/gpuaddon.bin" ] || [ ! -f "$CACHE_ROOT/runtime-m51/owner-trust.bundle" ] ); then
+          if [ ! -f "$CACHE_ROOT/runtime-m53/gpuaddon.bin" ] || [ ! -f "$CACHE_ROOT/runtime-m53/owner-trust.bundle" ]; then
             if ! command -v rustup >/dev/null; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             fi
@@ -198,13 +197,8 @@ workflows:
           set -eo pipefail
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$HOME/.cargo/bin:$PATH"
           cd "$WORK_ROOT/UniXNU"
-          CACHE_DIR="$CACHE_ROOT/runtime-m52"
+          CACHE_DIR="$CACHE_ROOT/runtime-m53"
           SEED_CACHE_DIR="$CACHE_DIR"
-          if [ ! -f "$SEED_CACHE_DIR/gpuaddon.bin" ] || [ ! -f "$SEED_CACHE_DIR/owner-trust.bundle" ]; then
-            if [ -f "$CACHE_ROOT/runtime-m51/gpuaddon.bin" ] && [ -f "$CACHE_ROOT/runtime-m51/owner-trust.bundle" ]; then
-              SEED_CACHE_DIR="$CACHE_ROOT/runtime-m51"
-            fi
-          fi
           TREE_DIR="out/liuqin/ipados-27.0.1-24A446/liuqin_ipados27/tree"
           EXTRA_ARGS=()
           mkdir -p "$CACHE_DIR"

@@ -93,7 +93,8 @@ class ShengBattery : public IOPMPowerSource {
     bool chargeAuthEnabled = true, thermalWriteEnabled = true, thermalRemoveEnabled = false;
     bool cableKnown = false, usbDisconnected = false;
     uint32_t cableGeneration = 0;
-    uint64_t lastThermalMs = 0, lastChargeSig = ~0ULL;
+    uint64_t lastThermalMs = 0, lastChargeSig = ~0ULL, lastTelemetrySig = ~0ULL;
+    int32_t peakChargeMa = 0, peakPowerMaxW = 0;
     IOTimerEventSource *authTimer = nullptr, *thermalTimer = nullptr;
     uint32_t sdpLimit = 0;
     ShengAdspChannel *channel = nullptr;
@@ -287,6 +288,9 @@ class ShengBattery : public IOPMPowerSource {
         const unsigned fccMa = (((bm.valid >> BmChargeCurrent) & 1u) && bm.value[BmChargeCurrent] > 0)
                                ? (unsigned)(bm.value[BmChargeCurrent] / 1000)
                                : (unsigned)(thermal.applied_fcc_ua / 1000u);
+        bool peakUpdated = false;
+        if (s.external && s.current_ma > peakChargeMa) { peakChargeMa = s.current_ma; peakUpdated = true; }
+        if (s.external && powerMax > peakPowerMaxW) { peakPowerMaxW = powerMax; peakUpdated = true; }
         const uint32_t thermalSig = (uint32_t)(thermalLvl > 100 ? (thermalLvl / 100000) : thermalLvl) & 0xffu;
         const uint64_t sig = ((uint64_t)(online & 1) << 0) |
                              ((uint64_t)(usbType & 0xff) << 4) |
@@ -302,6 +306,37 @@ class ShengBattery : public IOPMPowerSource {
                   online, usbType, realType, powerMax, s.voltage_mv, s.current_ma,
                   pdAuth, gaugeAuth, auth.state, auth.result, thermalLvl,
                   bm.thermal_sets, bm.thermal_result, fccMa);
+        }
+        const uint64_t tsig = sig ^ ((uint64_t)(uint32_t)(s.current_ma / 50) << 49) ^
+                              ((uint64_t)(bm.thermal_sets & 0xffu) << 56) ^
+                              ((uint64_t)(uint32_t)(powerMax & 0xff) << 1) ^
+                              ((uint64_t)(thermalRemoveEnabled ? 1u : 0u) << 3);
+        if (peakUpdated || tsig != lastTelemetrySig) {
+            lastTelemetrySig = tsig;
+            if (OSDictionary *tel = OSDictionary::withCapacity(16)) {
+                const auto put = [&](const char *k, int64_t v) {
+                    OSNumber *n = OSNumber::withNumber((unsigned long long)(int32_t)v, 32);
+                    if (n) { tel->setObject(k, n); n->release(); }
+                };
+                put("Online", online);
+                put("UsbType", usbType);
+                put("RealType", realType);
+                put("PowerMaxW", powerMax);
+                put("PeakPowerMaxW", peakPowerMaxW);
+                put("CurrentMa", s.current_ma);
+                put("PeakChargeMa", peakChargeMa);
+                put("FccMa", (int64_t)fccMa);
+                put("ThermalRemove", thermalRemoveEnabled ? 1 : 0);
+                put("ThermalLevel", thermalLvl);
+                put("ThermalSets", bm.thermal_sets);
+                put("ThermalResult", bm.thermal_result);
+                put("PdAuth", pdAuth);
+                put("GaugeAuth", gaugeAuth);
+                put("AuthState", auth.state);
+                put("AuthResult", auth.result);
+                setProperty("ShengChargeTelemetry", tel);
+                tel->release();
+            }
         }
     }
     void publish() {

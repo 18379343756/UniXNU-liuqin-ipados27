@@ -852,11 +852,13 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     apple80211req *rq = static_cast<apple80211req *>(data);
     if (ifp != kKernelRequest) rq->req_kernel = 0;   // the caller of an ioctl owns those bytes
     const uint32_t len = rq->req_len; const int32_t val = rq->req_val;
+    if (gLock) lck_mtx_lock(gLock);
     int e = apple80211(cmd == SIOCSA80211, *rq);
+    if (gLock) lck_mtx_unlock(gLock);
     // every request with its answer, for the first few hundred; then a type's first one only
     static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
     if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
-    const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
+    const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kCipherKey || type == kState || type == kDisassociate;
     if (joinState) {
       nw_wifi_status current; visible_status(current);
       log(6, "wifi-net: state op %d %c ret %d sta %u pending %u res %d rssi %d", type,
@@ -888,13 +890,129 @@ class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Co
 OSDefineMetaClassAndStructors(IO80211Controller, IOService);
 class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
 OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
+// Apple80211 IOUserClient tunnel for iPadOS wireless daemons (eapolclient, configd, wifid, wifip2pd).
+class Sheng80211UserClient : public IOUserClient {
+  OSDeclareDefaultStructors(Sheng80211UserClient);
+  enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
+ public:
+  bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE {
+    return IOUserClient::initWithTask(owningTask, securityID, type);
+  }
+  IOReturn clientClose() APPLE_KEXT_OVERRIDE {
+    terminate();
+    return kIOReturnSuccess;
+  }
+  static IOReturn answerByte(IOExternalMethodArguments *args, uint8_t value) {
+    if (IOMemoryDescriptor *out = args->structureOutputDescriptor) {
+      if (args->structureOutputDescriptorSize < 1) return kIOReturnBadArgument;
+      if (out->prepare() != kIOReturnSuccess) return kIOReturnVMError;
+      const IOReturn rc = out->writeBytes(0, &value, 1) == 1 ? kIOReturnSuccess : kIOReturnVMError;
+      out->complete();
+      if (rc == kIOReturnSuccess) args->structureOutputDescriptorSize = 1;
+      return rc;
+    }
+    if (!args->structureOutput || args->structureOutputSize < 1) return kIOReturnBadArgument;
+    *static_cast<uint8_t *>(args->structureOutput) = value;
+    args->structureOutputSize = 1;
+    return kIOReturnSuccess;
+  }
+  IOReturn request(IOExternalMethodArguments *args) {
+    uint8_t *input = static_cast<uint8_t *>(IOMallocData(kInputSize));
+    if (!input) return kIOReturnNoMemory;
+    IOReturn result = kIOReturnBadArgument;
+    bool have = false;
+    if (IOMemoryDescriptor *in = args->structureInputDescriptor) {
+      if (in->getLength() == kInputSize && in->prepare() == kIOReturnSuccess) {
+        have = in->readBytes(0, input, kInputSize) == kInputSize;
+        in->complete();
+      }
+    } else if (args->structureInput && args->structureInputSize == kInputSize) {
+      memcpy(input, args->structureInput, kInputSize);
+      have = true;
+    }
+    if (have) {
+      uint32_t code = 0, sent = 0, length = 0;
+      memcpy(&code, input, 4);
+      memcpy(&sent, input + 4, 4);
+      memcpy(&length, input + kRequestAt + 24, 4);
+      const bool set = code == SIOCSA80211;
+      const uint32_t room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
+      if (!length) {
+        if (set) length = sent;
+        else if (sent) length = sent < room ? sent : room;
+        else if (room > 4) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
+        memcpy(input + kRequestAt + 24, &length, 4);
+      }
+      if ((set || code == SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {
+        if (sent < length) memset(input + kDataAt + sent, 0, length - sent);
+        apple80211req rq;
+        memcpy(&rq, input + kRequestAt, sizeof rq);
+        rq.req_kernel = 1;
+        rq.req_len = length;
+        rq.req_data = length ? reinterpret_cast<user_addr_t>(input + kDataAt) : 0;
+        const int e = if_ioctl(kKernelRequest, code, &rq);
+        result = static_cast<IOReturn>(e);
+        if (set && (rq.req_type == kCipherKey || rq.req_type == kAssociate || rq.req_type == kAuthType)) {
+          log(6, "wifi-net: uc set type %d len %u val %d -> %d", rq.req_type, length, rq.req_val, e);
+        }
+        if (!result && !set) {
+          uint32_t outLen = rq.req_len > kDataMax ? static_cast<uint32_t>(kDataMax) : rq.req_len;
+          uint32_t value = static_cast<uint32_t>(rq.req_val);
+          const void *from = outLen ? static_cast<const void *>(input + kDataAt) : &value;
+          const uint32_t bytes = outLen ? outLen : 4;
+          if (IOMemoryDescriptor *out = args->structureOutputDescriptor) {
+            const uint32_t n = bytes < args->structureOutputDescriptorSize ? bytes : args->structureOutputDescriptorSize;
+            if (out->prepare() != kIOReturnSuccess) result = kIOReturnVMError;
+            else {
+              if (out->writeBytes(0, from, n) != n) result = kIOReturnVMError;
+              else args->structureOutputDescriptorSize = n;
+              out->complete();
+            }
+          } else if (args->structureOutput) {
+            const uint32_t n = bytes < args->structureOutputSize ? bytes : args->structureOutputSize;
+            memcpy(args->structureOutput, from, n);
+            args->structureOutputSize = n;
+          }
+        }
+      }
+    }
+    memset(input, 0, kInputSize);
+    IOFreeData(input, kInputSize);
+    return result;
+  }
+  IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) APPLE_KEXT_OVERRIDE {
+    if (!args) return kIOReturnBadArgument;
+    switch (selector) {
+    case 0: return request(args);
+    case 1: return answerByte(args, 1);
+    case 5: case 7: return answerByte(args, 0);
+    default: {
+      static unsigned said;
+      if (said++ < 8) log(6, "wifi-net: uc selector %u not handled", selector);
+      return kIOReturnUnsupported;
+    }
+    }
+  }
+};
+OSDefineMetaClassAndStructors(Sheng80211UserClient, IOUserClient);
+
 // The system's network configuration and wireless daemon tell a wireless interface by its class name.
 class IO80211Interface : public IONetworkInterface {
   OSDeclareDefaultStructors(IO80211Interface);
  public:
-  IOReturn newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **) APPLE_KEXT_OVERRIDE {
-    static unsigned said; if (said++ < 4) log(6, "wifi-net: a user client of type %u was asked for: none offered (ioctl path)", static_cast<unsigned>(type));
-    return kIOReturnUnsupported;
+  IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *, IOUserClient **handler) APPLE_KEXT_OVERRIDE {
+    if (type != 0 || !handler) {
+      static unsigned said; if (said++ < 8) log(6, "wifi-net: unsupported user client type %u", static_cast<unsigned>(type));
+      return kIOReturnUnsupported;
+    }
+    Sheng80211UserClient *client = OSTypeAlloc(Sheng80211UserClient);
+    if (!client || !client->initWithTask(task, security, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
+    if (!client->attach(this)) { client->release(); return kIOReturnError; }
+    if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
+    static unsigned opened;
+    if (opened++ < 16) log(6, "wifi-net: user client opened (type %u, count %u)", static_cast<unsigned>(type), opened);
+    *handler = client;
+    return kIOReturnSuccess;
   }
 };
 OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface);
@@ -951,10 +1069,13 @@ void publish_registry(const char *ifname) {
   controller->setProperty("IOBuiltin", true);
   controller = static_cast<IO80211Controller *>(publish(controller, platform, "ShengWLANController"));
   if (!controller) { wlan->release(); log(3, "wifi-net: the controller did not start"); return; }
+  if (OSData *mac = OSData::withBytes(gMac, 6)) { wlan->setProperty("IOMACAddress", mac); mac->release(); }
   wlan->setProperty("IOInterfaceName", ifname); wlan->setProperty("BSD Name", ifname); wlan->setProperty("IOInterfaceNamePrefix", "en");
   if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
   if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
   wlan->setProperty("IOBuiltin", true); wlan->setProperty("IOPrimaryInterface", true); wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
+  wlan->setProperty("NativeSandboxGrantProcess", "wifid,configd,eapolclient,wifip2pd");
+  wlan->setProperty("IOUserClientClass", "Sheng80211UserClient");
   if (!publish(wlan, controller, "ShengWLAN")) log(3, "wifi-net: the interface service did not start"); else wlan->release();
   controller->release();
 }
