@@ -565,7 +565,7 @@ public:
         uint32_t thermalWrite = 1;
         PE_parse_boot_argn("charge-thermal-write", &thermalWrite, sizeof thermalWrite);
         thermalWriteEnabled = thermalWrite != 0;
-        uint32_t thermalRemove = 0;
+        uint32_t thermalRemove = 1;
         PE_parse_boot_argn("charge-thermal-remove", &thermalRemove, sizeof thermalRemove);
         thermalRemoveEnabled = thermalRemove != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
