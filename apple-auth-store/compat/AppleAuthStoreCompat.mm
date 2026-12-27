@@ -4584,7 +4584,7 @@ rw_sapd_sign(NSData *data)
 	int conn_err = 0;
 	NSData *body = rw_loopback_http_request(8099u, "/sign", @"POST",
 	    @{ @"Content-Type": @"application/octet-stream" }, data,
-	    250, 8000, 65536u, &status, &conn_err);
+	    250, 15000, 65536u, &status, &conn_err);
 	t_in_sapd_sign--;
 	if (status > 0) {
 		rw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
@@ -6937,10 +6937,40 @@ hook_MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal)
 }
 
 #if TARGET_OS_IPHONE
+extern "C" void AudioServicesPlaySystemSoundWithCompletion(uint32_t inSystemSoundID, void (^inCompletionBlock)(void));
+
+static void
+hook_AudioServicesPlaySystemSoundWithCompletion(uint32_t inSystemSoundID, void (^inCompletionBlock)(void))
+{
+	if (!g_is_payment_angel || inCompletionBlock == nil) {
+		AudioServicesPlaySystemSoundWithCompletion(inSystemSoundID, inCompletionBlock);
+		return;
+	}
+	rw_log("unixnu_auth[ServicesPaymentAngel]: AudioServicesPlaySystemSoundWithCompletion(id=%u) watchdog armed (1200ms)\n",
+	    inSystemSoundID);
+	void (^cb)(void) = [inCompletionBlock copy];
+	__block int32_t fired = 0;
+	void (^wrapped)(void) = ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			cb();
+		}
+	};
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200LL * NSEC_PER_MSEC)),
+	    dispatch_get_main_queue(), ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			rw_log("unixnu_auth[ServicesPaymentAngel]: AudioServices watchdog fired completion (id=%u)\n",
+			    inSystemSoundID);
+			cb();
+		}
+	});
+	AudioServicesPlaySystemSoundWithCompletion(inSystemSoundID, wrapped);
+}
+
 DYLD_INTERPOSE(hook_MGCopyAnswer, MGCopyAnswer);
 DYLD_INTERPOSE(hook_MGGetBoolAnswer, MGGetBoolAnswer);
 DYLD_INTERPOSE(hook_MGGetSInt32Answer, MGGetSInt32Answer);
 DYLD_INTERPOSE(hook_MGGetSInt64Answer, MGGetSInt64Answer);
+DYLD_INTERPOSE(hook_AudioServicesPlaySystemSoundWithCompletion, AudioServicesPlaySystemSoundWithCompletion);
 #endif
 
 static id (*orig_mi_check_caps)(id, SEL, id, id, NSError *__autoreleasing *);
@@ -10076,7 +10106,7 @@ unixnu_sapd_absinthe_sign(NSData *body)
 	int conn_err = 0;
 	NSData *resp = rw_loopback_http_request(8099u, "/absinthe-sign", @"POST",
 	    @{ @"Content-Type": @"application/octet-stream" }, payload,
-	    250, 8000, 65536u, &status, &conn_err);
+	    250, 25000, 65536u, &status, &conn_err);
 	if (status == 200 && resp != nil && resp.length > 0u && resp.length <= 16384u) {
 		rw_cb_ok(&g_sapd_nac_cb_mu, &g_sapd_nac_cb);
 		__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
@@ -15925,6 +15955,157 @@ install_non_sep_biometrics_hooks(void)
 	}
 }
 
+/*
+ * ServicesPaymentAngel blue-checkmark hang watchdog + appstored payment-sheet
+ * lifecycle diagnostics.
+ *
+ * After password authentication succeeds and appstored returns authorization
+ * result=0, ServicesPaymentAngel reveals PKGlyphView's checkmark and plays
+ * systemSoundID=1394. When QuartzCore/CAStateController drops the completion
+ * handler, the sheet hangs forever on the blue checkmark and never notifies
+ * appstored. A 1.2s main-thread one-shot watchdog guarantees completion fires
+ * exactly once so ServicesPaymentUI finishes its native dismissal cleanly.
+ */
+static void (*orig_pk_glyph_set_state)(id, SEL, NSInteger, BOOL, void (^)(BOOL));
+static void
+hook_pk_glyph_set_state(id self, SEL _cmd, NSInteger state, BOOL animated, void (^completionHandler)(BOOL))
+{
+	void (*orig_fn)(id, SEL, NSInteger, BOOL, void (^)(BOOL)) =
+	    __atomic_load_n(&orig_pk_glyph_set_state, __ATOMIC_ACQUIRE);
+	rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView setState:%ld animated:%d hasCompletion:%d\n",
+	    (long)state, animated ? 1 : 0, completionHandler != nil ? 1 : 0);
+	if (completionHandler == nil) {
+		if (orig_fn != NULL) {
+			orig_fn(self, _cmd, state, animated, nil);
+		}
+		return;
+	}
+	void (^cb)(BOOL) = [completionHandler copy];
+	__block int32_t fired = 0;
+	void (^wrapped)(BOOL) = ^(BOOL finished) {
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			cb(finished);
+		}
+	};
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200LL * NSEC_PER_MSEC)),
+	    dispatch_get_main_queue(), ^{
+		if (__atomic_exchange_n(&fired, 1, __ATOMIC_ACQ_REL) == 0) {
+			rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView watchdog fired completion (state=%ld)\n",
+			    (long)state);
+			cb(YES);
+		}
+	});
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, state, animated, wrapped);
+	} else {
+		wrapped(YES);
+	}
+}
+
+static void (*orig_ams_pst_auth)(id, SEL, id, id, id);
+static void
+hook_ams_pst_auth(id self, SEL _cmd, id sheet, id payment, id handler)
+{
+	rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask didAuthorizePayment (sheet=%p payment=%p handler=%p)\n",
+	    (__bridge void *)sheet, (__bridge void *)payment, (__bridge void *)handler);
+	void (*orig_fn)(id, SEL, id, id, id) = __atomic_load_n(&orig_ams_pst_auth, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, sheet, payment, handler);
+	}
+}
+
+static void (*orig_ams_pst_did_finish)(id, SEL, id);
+static void
+hook_ams_pst_did_finish(id self, SEL _cmd, id sheet)
+{
+	rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask paymentSheetDidFinish (sheet=%p)\n",
+	    (__bridge void *)sheet);
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ams_pst_did_finish, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, sheet);
+	}
+}
+
+static void (*orig_ams_pst_did_finish_err)(id, SEL, id, id);
+static void
+hook_ams_pst_did_finish_err(id self, SEL _cmd, id sheet, id err)
+{
+	long ecode = [err isKindOfClass:[NSError class]] ? (long)[(NSError *)err code] : 0L;
+	rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask didFinishWithError (sheet=%p err=%ld)\n",
+	    (__bridge void *)sheet, ecode);
+	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_ams_pst_did_finish_err, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, sheet, err);
+	}
+}
+
+static void (*orig_spk_did_finish)(id, SEL, id);
+static void
+hook_spk_did_finish(id self, SEL _cmd, id arg)
+{
+	rw_log("unixnu_auth[ServicesPaymentAngel]: SPKPaymentSheet paymentSheetDidFinish (arg=%p)\n",
+	    (__bridge void *)arg);
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_spk_did_finish, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, arg);
+	}
+}
+
+static void (*orig_psvc_dismiss)(id, SEL, BOOL, void (^)(void));
+static void
+hook_psvc_dismiss(id self, SEL _cmd, BOOL animated, void (^completion)(void))
+{
+	rw_log("unixnu_auth[ServicesPaymentAngel]: PaymentSheetViewController dismissViewControllerAnimated:%d\n",
+	    animated ? 1 : 0);
+	void (*orig_fn)(id, SEL, BOOL, void (^)(void)) = __atomic_load_n(&orig_psvc_dismiss, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, animated, completion);
+	}
+}
+
+static void
+install_payment_sheet_hooks(void)
+{
+	if (g_is_payment_angel) {
+		static bool done_pk_glyph = false;
+		static bool done_spk_sheet = false;
+		static bool done_psvc = false;
+		if (!done_pk_glyph && objc_getClass("PKGlyphView") != Nil) {
+			done_pk_glyph = true;
+			if (rw_hook_method("PKGlyphView", "setState:animated:completionHandler:", false,
+			        (IMP)hook_pk_glyph_set_state, (IMP *)&orig_pk_glyph_set_state)) {
+				rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView 1200ms watchdog armed\n");
+			}
+		}
+		if (!done_spk_sheet && objc_getClass("SPKPaymentSheet") != Nil) {
+			done_spk_sheet = true;
+			(void)rw_hook_method("SPKPaymentSheet", "paymentSheetDidFinish:", false,
+			    (IMP)hook_spk_did_finish, (IMP *)&orig_spk_did_finish);
+		}
+		if (!done_psvc && objc_getClass("PaymentSheetViewController") != Nil) {
+			done_psvc = true;
+			(void)rw_hook_method("PaymentSheetViewController", "dismissViewControllerAnimated:completion:", false,
+			    (IMP)hook_psvc_dismiss, (IMP *)&orig_psvc_dismiss);
+		}
+	}
+	if (g_is_appstored) {
+		static bool done_ams_pst = false;
+		if (!done_ams_pst && objc_getClass("AMSPaymentSheetTask") != Nil) {
+			done_ams_pst = true;
+			int hooked = 0;
+			hooked += rw_hook_method("AMSPaymentSheetTask", "paymentSheet:didAuthorizePayment:handler:", false,
+			    (IMP)hook_ams_pst_auth, (IMP *)&orig_ams_pst_auth) ? 1 : 0;
+			hooked += rw_hook_method("AMSPaymentSheetTask", "paymentSheetDidFinish:", false,
+			    (IMP)hook_ams_pst_did_finish, (IMP *)&orig_ams_pst_did_finish) ? 1 : 0;
+			hooked += rw_hook_method("AMSPaymentSheetTask", "paymentSheet:didFinishWithError:", false,
+			    (IMP)hook_ams_pst_did_finish_err, (IMP *)&orig_ams_pst_did_finish_err) ? 1 : 0;
+			if (hooked > 0) {
+				rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask diag hooks armed (%d)\n", hooked);
+			}
+		}
+	}
+}
+
 static void
 rw_install_all_objc_hooks(void)
 {
@@ -15951,6 +16132,7 @@ rw_install_all_objc_hooks(void)
 	install_anisette_hooks();
 	install_appstored_download_hooks();
 	install_non_sep_biometrics_hooks();
+	install_payment_sheet_hooks();
 	if (g_is_appstore &&
 	    __atomic_load_n(&g_store_ams_done, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_store_rp_done, __ATOMIC_ACQUIRE) != 0 &&

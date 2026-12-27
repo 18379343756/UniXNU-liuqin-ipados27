@@ -102,6 +102,7 @@ def main() -> None:
         str(src), *(str(p) for p in extra_tbds),
         '-framework', 'Foundation',
         '-framework', 'Security',
+        '-framework', 'AudioToolbox',
         '-o', str(dylib),
     ], check=True)
     dylib.chmod(0o755)
