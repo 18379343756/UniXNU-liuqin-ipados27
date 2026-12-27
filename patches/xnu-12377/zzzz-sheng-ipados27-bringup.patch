@@ -163,7 +163,7 @@ index a4f494d..52c1448 100644
  			}
  			at += entry->d_reclen;
  		}
-@@ -8552,22 +8590,75 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -8552,22 +8590,68 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		kfree_data(buffer, 4096);
  	}
  	vnode_put(vp);
@@ -175,13 +175,6 @@ index a4f494d..52c1448 100644
 +static void
 +native_ls_store_drop(proc_t p, user_addr_t scratch)
 +{
-+	extern int liuqin_ls_store_is_populated(void) __attribute__((weak_import));
-+	uint32_t ls_reset = 0;
-+	PE_parse_boot_argn("ls-reset", &ls_reset, sizeof(ls_reset));
-+	if (!ls_reset && liuqin_ls_store_is_populated && liuqin_ls_store_is_populated()) {
-+		native_ls_store_status = -2;
-+		return;
-+	}
 +	/* LaunchServices keeps its database in the Library/Caches of lsd's data container, whose name is a UUID made when the Data store
 +	 * was: it is searched for (the fixed UUID of one earlier store, 5C583048-..., did not exist in this one, so the database was never
 +	 * dropped and the staged system apps of iPadOS 27 -- Safari, Photos, Camera, App Store and 49 more, shown in /Applications by
