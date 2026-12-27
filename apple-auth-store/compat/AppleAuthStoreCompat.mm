@@ -60,6 +60,8 @@ xpc_connection_t unixnu_orig_xpc_connection_create_mach_service(
     const char *name, dispatch_queue_t targetq, uint64_t flags)
     XPC_RETURNS_RETAINED __asm__("_xpc_connection_create_mach_service");
 CFTypeRef MGCopyAnswer(CFStringRef key);
+CFTypeRef MGCopyAnswerWithError(CFStringRef key, int *outError);
+CFDictionaryRef MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options);
 Boolean MGGetBoolAnswer(CFStringRef key);
 SInt32 MGGetSInt32Answer(CFStringRef key, SInt32 defaultVal);
 SInt64 MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal);
@@ -6824,6 +6826,82 @@ rw_cfstring_to_cstr(CFStringRef key, char *buf, size_t cap)
 	return CFStringGetCString(key, buf, (CFIndex)cap, kCFStringEncodingUTF8) ? true : false;
 }
 
+static uint32_t g_disk_usage_fix_log_cnt = 0;
+
+static unsigned long long
+rw_compute_fixed_total_disk_cap(void)
+{
+	CFTypeRef du = MGCopyAnswer(CFSTR("DiskUsage"));
+	if (du == NULL) {
+		return 0ULL;
+	}
+	unsigned long long fixed = 0ULL;
+	if (CFGetTypeID(du) == CFDictionaryGetTypeID()) {
+		NSDictionary *d = (__bridge NSDictionary *)du;
+		id td = d[@"TotalDiskCapacity"];
+		id tdata = d[@"TotalDataCapacity"];
+		id tsys = d[@"TotalSystemCapacity"];
+		if ([td isKindOfClass:[NSNumber class]] && [tdata isKindOfClass:[NSNumber class]]) {
+			unsigned long long diskCap = [td unsignedLongLongValue];
+			unsigned long long dataCap = [tdata unsignedLongLongValue];
+			unsigned long long sysCap = [tsys isKindOfClass:[NSNumber class]]
+			    ? [tsys unsignedLongLongValue] : 0ULL;
+			if (dataCap > 0ULL && diskCap > 0ULL && diskCap < dataCap) {
+				fixed = dataCap + (sysCap > 0ULL ? sysCap : diskCap);
+			}
+		}
+	}
+	CFRelease(du);
+	return fixed;
+}
+
+static CFTypeRef
+rw_normalize_preferences_mg_answer(CFStringRef key, CFTypeRef ans)
+{
+	if (ans == NULL || !g_is_preferences || key == NULL) {
+		return ans;
+	}
+	char kbuf[64];
+	if (!rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf))) {
+		return ans;
+	}
+	if (strcmp(kbuf, "DiskUsage") == 0 && CFGetTypeID(ans) == CFDictionaryGetTypeID()) {
+		NSDictionary *origDict = (__bridge NSDictionary *)ans;
+		id totalDiskObj = origDict[@"TotalDiskCapacity"];
+		id totalDataObj = origDict[@"TotalDataCapacity"];
+		id totalSysObj = origDict[@"TotalSystemCapacity"];
+		if ([totalDiskObj isKindOfClass:[NSNumber class]] &&
+		    [totalDataObj isKindOfClass:[NSNumber class]]) {
+			unsigned long long diskCap = [totalDiskObj unsignedLongLongValue];
+			unsigned long long dataCap = [totalDataObj unsignedLongLongValue];
+			unsigned long long sysCap = [totalSysObj isKindOfClass:[NSNumber class]]
+			    ? [totalSysObj unsignedLongLongValue] : 0ULL;
+			if (dataCap > 0ULL && diskCap > 0ULL && diskCap < dataCap) {
+				unsigned long long fixedDiskCap = dataCap + (sysCap > 0ULL ? sysCap : diskCap);
+				NSMutableDictionary *mut = [origDict mutableCopy];
+				mut[@"TotalDiskCapacity"] = @(fixedDiskCap);
+				if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+					rw_log("unixnu_auth[Preferences]: fixed DiskUsage TotalDiskCapacity %llu -> %llu\n",
+					    diskCap, fixedDiskCap);
+				}
+				CFRelease(ans);
+				return (__bridge_retained CFTypeRef)mut;
+			}
+		}
+	} else if (strcmp(kbuf, "TotalDiskCapacity") == 0 && CFGetTypeID(ans) == CFNumberGetTypeID()) {
+		unsigned long long cur = [(__bridge NSNumber *)ans unsignedLongLongValue];
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > cur) {
+			if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+				rw_log("unixnu_auth[Preferences]: fixed TotalDiskCapacity %llu -> %llu\n", cur, fixed);
+			}
+			CFRelease(ans);
+			return (__bridge_retained CFTypeRef)@(fixed);
+		}
+	}
+	return ans;
+}
+
 static CFTypeRef
 hook_MGCopyAnswer(CFStringRef key)
 {
@@ -6859,31 +6937,7 @@ hook_MGCopyAnswer(CFStringRef key)
 		}
 	}
 	CFTypeRef ans = MGCopyAnswer(key);
-	if (ans != NULL && g_is_preferences && key != NULL) {
-		char kbuf[64];
-		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
-		    strcmp(kbuf, "DiskUsage") == 0 &&
-		    CFGetTypeID(ans) == CFDictionaryGetTypeID()) {
-			NSDictionary *origDict = (__bridge NSDictionary *)ans;
-			id totalDiskObj = origDict[@"TotalDiskCapacity"];
-			id totalDataObj = origDict[@"TotalDataCapacity"];
-			id totalSysObj = origDict[@"TotalSystemCapacity"];
-			if ([totalDiskObj isKindOfClass:[NSNumber class]] &&
-			    [totalDataObj isKindOfClass:[NSNumber class]]) {
-				unsigned long long diskCap = [totalDiskObj unsignedLongLongValue];
-				unsigned long long dataCap = [totalDataObj unsignedLongLongValue];
-				unsigned long long sysCap = [totalSysObj isKindOfClass:[NSNumber class]]
-				    ? [totalSysObj unsignedLongLongValue] : 0ULL;
-				if (dataCap > 0ULL && diskCap > 0ULL && diskCap < dataCap) {
-					unsigned long long fixedDiskCap = dataCap + (sysCap > 0ULL ? sysCap : diskCap);
-					NSMutableDictionary *mut = [origDict mutableCopy];
-					mut[@"TotalDiskCapacity"] = @(fixedDiskCap);
-					CFRelease(ans);
-					return (__bridge_retained CFTypeRef)mut;
-				}
-			}
-		}
-	}
+	ans = rw_normalize_preferences_mg_answer(key, ans);
 	if (ans == NULL && key != NULL) {
 		char kbuf[64];
 		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
@@ -6892,6 +6946,54 @@ hook_MGCopyAnswer(CFStringRef key)
 		}
 	}
 	return ans;
+}
+
+static CFTypeRef
+hook_MGCopyAnswerWithError(CFStringRef key, int *outError)
+{
+	CFTypeRef ans = MGCopyAnswerWithError(key, outError);
+	return rw_normalize_preferences_mg_answer(key, ans);
+}
+
+static CFDictionaryRef
+hook_MGCopyMultipleAnswers(CFArrayRef keys, CFDictionaryRef options)
+{
+	CFDictionaryRef ans = MGCopyMultipleAnswers(keys, options);
+	if (ans == NULL || !g_is_preferences || CFGetTypeID(ans) != CFDictionaryGetTypeID()) {
+		return ans;
+	}
+	NSDictionary *orig = (__bridge NSDictionary *)ans;
+	id du = orig[@"DiskUsage"];
+	id tdc = orig[@"TotalDiskCapacity"];
+	if (du == nil && tdc == nil) {
+		return ans;
+	}
+	NSMutableDictionary *mut = [orig mutableCopy];
+	bool changed = false;
+	if ([du isKindOfClass:[NSDictionary class]]) {
+		CFRetain((__bridge CFTypeRef)du);
+		CFTypeRef fixedDu = rw_normalize_preferences_mg_answer(CFSTR("DiskUsage"), (__bridge CFTypeRef)du);
+		if (fixedDu != NULL) {
+			NSDictionary *fd = (__bridge_transfer NSDictionary *)fixedDu;
+			if (fd != du) {
+				mut[@"DiskUsage"] = fd;
+				changed = true;
+			}
+		}
+	}
+	if ([tdc isKindOfClass:[NSNumber class]]) {
+		unsigned long long cur = [(NSNumber *)tdc unsignedLongLongValue];
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > cur) {
+			mut[@"TotalDiskCapacity"] = @(fixed);
+			changed = true;
+		}
+	}
+	if (!changed) {
+		return ans;
+	}
+	CFRelease(ans);
+	return (__bridge_retained CFDictionaryRef)mut;
 }
 
 static Boolean
@@ -6933,7 +7035,18 @@ hook_MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal)
 			return (SInt64)i64v;
 		}
 	}
-	return MGGetSInt64Answer(key, defaultVal);
+	SInt64 v = MGGetSInt64Answer(key, defaultVal);
+	if (g_is_preferences && key != NULL) {
+		char kbuf[64];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    strcmp(kbuf, "TotalDiskCapacity") == 0) {
+			unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+			if (fixed > (unsigned long long)(v > 0 ? v : 0)) {
+				return (SInt64)fixed;
+			}
+		}
+	}
+	return v;
 }
 
 #if TARGET_OS_IPHONE
@@ -6967,6 +7080,8 @@ hook_AudioServicesPlaySystemSoundWithCompletion(uint32_t inSystemSoundID, void (
 }
 
 DYLD_INTERPOSE(hook_MGCopyAnswer, MGCopyAnswer);
+DYLD_INTERPOSE(hook_MGCopyAnswerWithError, MGCopyAnswerWithError);
+DYLD_INTERPOSE(hook_MGCopyMultipleAnswers, MGCopyMultipleAnswers);
 DYLD_INTERPOSE(hook_MGGetBoolAnswer, MGGetBoolAnswer);
 DYLD_INTERPOSE(hook_MGGetSInt32Answer, MGGetSInt32Answer);
 DYLD_INTERPOSE(hook_MGGetSInt64Answer, MGGetSInt64Answer);
@@ -16063,9 +16178,37 @@ hook_psvc_dismiss(id self, SEL _cmd, BOOL animated, void (^completion)(void))
 	}
 }
 
+static long long (*orig_st_device_size)(id, SEL);
+static long long
+hook_st_device_size(id self, SEL _cmd)
+{
+	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_st_device_size, __ATOMIC_ACQUIRE);
+	long long sz = orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
+	if (sz > 0LL && sz < 20000000000LL) {
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > (unsigned long long)sz) {
+			if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+				rw_log("unixnu_auth[Preferences]: STStorageDiskMonitor deviceSize %lld -> %llu\n", sz, fixed);
+			}
+			return (long long)fixed;
+		}
+	}
+	return sz;
+}
+
 static void
 install_payment_sheet_hooks(void)
 {
+	if (g_is_preferences) {
+		static bool done_st_mon = false;
+		if (!done_st_mon && objc_getClass("STStorageDiskMonitor") != Nil) {
+			done_st_mon = true;
+			if (rw_hook_method("STStorageDiskMonitor", "deviceSize", false,
+			        (IMP)hook_st_device_size, (IMP *)&orig_st_device_size)) {
+				rw_log("unixnu_auth[Preferences]: STStorageDiskMonitor deviceSize hook armed\n");
+			}
+		}
+	}
 	if (g_is_payment_angel) {
 		static bool done_pk_glyph = false;
 		static bool done_spk_sheet = false;
