@@ -1,7 +1,300 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8597,6 +8597,153 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8658,7 +8658,292 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ 	if (path) {
+ 		kfree_data(path, 256);
+ 	}
+ }
++static int
++liuqin_purge_dir_files(proc_t p, user_addr_t scratch, const char *dir, int depth, vfs_context_t ctx)
++{
++	if (depth > 3) {
++		return 0;
++	}
++	vnode_t dvp = NULLVP;
++	if (vnode_lookup(dir, 0, &dvp, ctx) != 0) {
++		return 0;
++	}
++	if (!vnode_isdir(dvp)) {
++		vnode_put(dvp);
++		return 0;
++	}
++	int removed = 0;
++	char *buf = kalloc_data(4096, Z_WAITOK);
++	char *child = kalloc_data(512, Z_WAITOK);
++	uio_t uio = (buf && child) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	int eof = 0;
++	while (uio && !eof) {
++		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++		uio_addiov(uio, CAST_USER_ADDR_T(buf), 4096);
++		int entries = 0;
++		if (VNOP_READDIR(dvp, uio, 0, &eof, &entries, ctx) != 0) {
++			break;
++		}
++		const size_t used = 4096 - (size_t)uio_resid(uio);
++		if (!used) {
++			break;
++		}
++		for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++			const struct dirent *ent = (const struct dirent *)(buf + at);
++			if (!ent->d_reclen) {
++				break;
++			}
++			if (ent->d_namlen > 0 && ent->d_namlen < 200 &&
++			    !(ent->d_namlen == 1 && ent->d_name[0] == '.') &&
++			    !(ent->d_namlen == 2 && ent->d_name[0] == '.' && ent->d_name[1] == '.')) {
++				int n = snprintf(child, 512, "%s/%.*s", dir, (int)ent->d_namlen, ent->d_name);
++				if (n > 0 && n < 512) {
++					vnode_t cvp = NULLVP;
++					if (vnode_lookup(child, 0, &cvp, ctx) == 0) {
++						int isdir = vnode_isdir(cvp);
++						vnode_put(cvp);
++						if (isdir) {
++							removed += liuqin_purge_dir_files(p, scratch, child, depth + 1, ctx);
++						} else {
++							struct unlink_args req = {.path = scratch + 0xc00};
++							int32_t res = 0;
++							if (!copyout(child, req.path, (size_t)n + 1) && !unlink(p, &req, &res)) {
++								removed++;
++							}
++						}
++					}
++				}
++			}
++			at += ent->d_reclen;
++		}
++	}
++	if (uio) {
++		uio_free(uio);
++	}
++	if (child) {
++		kfree_data(child, 512);
++	}
++	if (buf) {
++		kfree_data(buf, 4096);
++	}
++	vnode_put(dvp);
++	return removed;
++}
++static int
++liuqin_purge_var_folders_iconservices(proc_t p, user_addr_t scratch, vfs_context_t ctx)
++{
++	static const char root[] = "/private/var/folders";
++	vnode_t rvp = NULLVP;
++	if (vnode_lookup(root, 0, &rvp, ctx) != 0) {
++		return 0;
++	}
++	int removed = 0;
++	char *rbuf = kalloc_data(4096, Z_WAITOK);
++	char *sbuf = kalloc_data(4096, Z_WAITOK);
++	char *bpath = kalloc_data(512, Z_WAITOK);
++	char *tpath = kalloc_data(512, Z_WAITOK);
++	uio_t ruio = (rbuf && sbuf && bpath && tpath) ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	int reof = 0;
++	while (ruio && !reof) {
++		uio_reset(ruio, uio_offset(ruio), UIO_SYSSPACE, UIO_READ);
++		uio_addiov(ruio, CAST_USER_ADDR_T(rbuf), 4096);
++		int entries = 0;
++		if (VNOP_READDIR(rvp, ruio, 0, &reof, &entries, ctx) != 0) {
++			break;
++		}
++		const size_t used = 4096 - (size_t)uio_resid(ruio);
++		if (!used) {
++			break;
++		}
++		for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++			const struct dirent *bent = (const struct dirent *)(rbuf + at);
++			if (!bent->d_reclen) {
++				break;
++			}
++			if (bent->d_namlen > 0 && bent->d_namlen < 64 &&
++			    !(bent->d_namlen == 1 && bent->d_name[0] == '.') &&
++			    !(bent->d_namlen == 2 && bent->d_name[0] == '.' && bent->d_name[1] == '.') &&
++			    !(bent->d_namlen == 2 && bent->d_name[0] == 'z' && bent->d_name[1] == 'z')) {
++				int bn = snprintf(bpath, 512, "%s/%.*s", root, (int)bent->d_namlen, bent->d_name);
++				vnode_t bvp = NULLVP;
++				if (bn > 0 && bn < 512 && vnode_lookup(bpath, 0, &bvp, ctx) == 0) {
++					if (vnode_isdir(bvp)) {
++						uio_t suio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++						int seof = 0;
++						while (suio && !seof) {
++							uio_reset(suio, uio_offset(suio), UIO_SYSSPACE, UIO_READ);
++							uio_addiov(suio, CAST_USER_ADDR_T(sbuf), 4096);
++							int sentries = 0;
++							if (VNOP_READDIR(bvp, suio, 0, &seof, &sentries, ctx) != 0) {
++								break;
++							}
++							const size_t sused = 4096 - (size_t)uio_resid(suio);
++							if (!sused) {
++								break;
++							}
++							for (size_t sat = 0; sat + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= sused;) {
++								const struct dirent *sent = (const struct dirent *)(sbuf + sat);
++								if (!sent->d_reclen) {
++									break;
++								}
++								if (sent->d_namlen > 0 && sent->d_namlen < 128 &&
++								    !(sent->d_namlen == 1 && sent->d_name[0] == '.') &&
++								    !(sent->d_namlen == 2 && sent->d_name[0] == '.' && sent->d_name[1] == '.')) {
++									int tn = snprintf(tpath, 512, "%s/%.*s/C/com.apple.iconservices", bpath, (int)sent->d_namlen, sent->d_name);
++									if (tn > 0 && tn < 512) {
++										removed += liuqin_purge_dir_files(p, scratch, tpath, 0, ctx);
++									}
++									tn = snprintf(tpath, 512, "%s/%.*s/C/com.apple.iconservices.store", bpath, (int)sent->d_namlen, sent->d_name);
++									if (tn > 0 && tn < 512) {
++										removed += liuqin_purge_dir_files(p, scratch, tpath, 0, ctx);
++									}
++								}
++								sat += sent->d_reclen;
++							}
++						}
++						if (suio) {
++							uio_free(suio);
++						}
++					}
++					vnode_put(bvp);
++				}
++			}
++			at += bent->d_reclen;
++		}
++	}
++	if (ruio) {
++		uio_free(ruio);
++	}
++	if (tpath) {
++		kfree_data(tpath, 512);
++	}
++	if (bpath) {
++		kfree_data(bpath, 512);
++	}
++	if (sbuf) {
++		kfree_data(sbuf, 4096);
++	}
++	if (rbuf) {
++		kfree_data(rbuf, 4096);
++	}
++	vnode_put(rvp);
++	return removed;
++}
++static bool
++liuqin_ls_store_populated(vfs_context_t ctx, uint64_t *out_size)
++{
++	static const char *const bases[] = {
++		"/private/var/mobile/Containers/Data/InternalDaemon",
++		"/private/var/containers/Data/InternalDaemon",
++	};
++	static const char ls_pfx[] = "com.apple.LaunchServices-";
++	static const char ls_sfx[] = ".csstore";
++	char *bbuf = kalloc_data(4096, Z_WAITOK);
++	char *cbuf = kalloc_data(4096, Z_WAITOK);
++	char *cdir = kalloc_data(512, Z_WAITOK);
++	char *fpath = kalloc_data(512, Z_WAITOK);
++	bool found = false;
++	for (unsigned b = 0; !found && bbuf && cbuf && cdir && fpath && b < sizeof(bases) / sizeof(bases[0]); ++b) {
++		vnode_t bvp = NULLVP;
++		if (vnode_lookup(bases[b], 0, &bvp, ctx) != 0) {
++			continue;
++		}
++		uio_t buio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		int beof = 0;
++		while (!found && buio && !beof) {
++			uio_reset(buio, uio_offset(buio), UIO_SYSSPACE, UIO_READ);
++			uio_addiov(buio, CAST_USER_ADDR_T(bbuf), 4096);
++			int entries = 0;
++			if (VNOP_READDIR(bvp, buio, 0, &beof, &entries, ctx) != 0) {
++				break;
++			}
++			const size_t used = 4096 - (size_t)uio_resid(buio);
++			if (!used) {
++				break;
++			}
++			for (size_t at = 0; !found && at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++				const struct dirent *ent = (const struct dirent *)(bbuf + at);
++				if (!ent->d_reclen) {
++					break;
++				}
++				if (ent->d_namlen > 8 && ent->d_namlen < 64 &&
++				    !(ent->d_namlen == 1 && ent->d_name[0] == '.') &&
++				    !(ent->d_namlen == 2 && ent->d_name[0] == '.' && ent->d_name[1] == '.')) {
++					int cn = snprintf(cdir, 512, "%s/%.*s/Library/Caches", bases[b], (int)ent->d_namlen, ent->d_name);
++					vnode_t cvp = NULLVP;
++					if (cn > 0 && cn < 512 && vnode_lookup(cdir, 0, &cvp, ctx) == 0) {
++						if (vnode_isdir(cvp)) {
++							uio_t cuio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++							int ceof = 0;
++							while (!found && cuio && !ceof) {
++								uio_reset(cuio, uio_offset(cuio), UIO_SYSSPACE, UIO_READ);
++								uio_addiov(cuio, CAST_USER_ADDR_T(cbuf), 4096);
++								int centries = 0;
++								if (VNOP_READDIR(cvp, cuio, 0, &ceof, &centries, ctx) != 0) {
++									break;
++								}
++								const size_t cused = 4096 - (size_t)uio_resid(cuio);
++								if (!cused) {
++									break;
++								}
++								for (size_t cat = 0; !found && cat + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= cused;) {
++									const struct dirent *cent = (const struct dirent *)(cbuf + cat);
++									if (!cent->d_reclen) {
++										break;
++									}
++									const size_t plen = sizeof(ls_pfx) - 1;
++									const size_t slen = sizeof(ls_sfx) - 1;
++									if (cent->d_namlen > plen + slen &&
++									    strncmp(cent->d_name, ls_pfx, plen) == 0 &&
++									    strncmp(cent->d_name + cent->d_namlen - slen, ls_sfx, slen) == 0) {
++										int fn = snprintf(fpath, 512, "%s/%.*s", cdir, (int)cent->d_namlen, cent->d_name);
++										vnode_t fvp = NULLVP;
++										if (fn > 0 && fn < 512 && vnode_lookup(fpath, 0, &fvp, ctx) == 0) {
++											struct vnode_attr va;
++											VATTR_INIT(&va);
++											VATTR_WANTED(&va, va_data_size);
++											if (vnode_getattr(fvp, &va, ctx) == 0 && va.va_data_size >= 262144ULL) {
++												if (out_size) {
++													*out_size = va.va_data_size;
++												}
++												found = true;
++											}
++											vnode_put(fvp);
++										}
++									}
++									cat += cent->d_reclen;
++								}
++							}
++							if (cuio) {
++								uio_free(cuio);
++							}
++						}
++						vnode_put(cvp);
++					}
++				}
++				at += ent->d_reclen;
++			}
++		}
++		if (buio) {
++			uio_free(buio);
++		}
++		vnode_put(bvp);
++	}
++	if (fpath) {
++		kfree_data(fpath, 512);
++	}
++	if (cdir) {
++		kfree_data(cdir, 512);
++	}
++	if (cbuf) {
++		kfree_data(cbuf, 4096);
++	}
++	if (bbuf) {
++		kfree_data(bbuf, 4096);
++	}
++	return found;
++}
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8691,7 +8976,115 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
  	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
  	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
@@ -83,15 +376,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		printf("[apple-auth-store-runtime] library=%d/%d daemon=%d/%d\n",
 +		    aas_lib_stage, aas_lib_status, aas_exec_stage, aas_exec_status);
 +	}
-+	/* One-time purge of stale on-disk icon caches (e.g. transparent 56 px Settings icons
-+	 * rendered on earlier GPU-backed iconservicesagent boots before FORCE_SOFTWARE_RENDERER=1). */
++	/* One-time purge v3 of stale on-disk icon caches including /private/var/folders/<bucket>/<sub>/C/com.apple.iconservices*. */
 +	{
-+		static const char ic_marker[] = "/private/var/ngpu/icon-cache-rebuilt-2";
++		static const char ic_marker[] = "/private/var/ngpu/icon-cache-rebuilt-3";
 +		static const char *const ic_dirs[] = {
-+			"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
-+			"/private/var/mobile/Library/Caches/com.apple.IconsCache",
-+			"/private/var/mobile/Library/Caches/com.apple.iconservices.store",
 +			"/Library/Caches/com.apple.iconservices.store",
++			"/private/var/mobile/Library/Caches/com.apple.iconservices.store",
++			"/private/var/mobile/Library/Caches/com.apple.IconsCache",
++			"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
 +		};
 +		vfs_context_t ic_ctx = vfs_context_current();
 +		vnode_t ic_mvp = NULLVP;
@@ -99,59 +391,23 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			vnode_put(ic_mvp);
 +		} else {
 +			int ic_removed = 0;
-+			char *ic_buf = kalloc_data(4096, Z_WAITOK);
-+			char *ic_path = kalloc_data(512, Z_WAITOK);
-+			for (unsigned d = 0; ic_buf && ic_path && d < sizeof(ic_dirs) / sizeof(ic_dirs[0]); ++d) {
-+				vnode_t dvp = NULLVP;
-+				if (vnode_lookup(ic_dirs[d], 0, &dvp, ic_ctx) != 0) {
-+					continue;
-+				}
-+				uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
-+				int eof = 0;
-+				while (uio && !eof) {
-+					uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
-+					uio_addiov(uio, CAST_USER_ADDR_T(ic_buf), 4096);
-+					int entries = 0;
-+					if (VNOP_READDIR(dvp, uio, 0, &eof, &entries, ic_ctx) != 0) {
-+						break;
-+					}
-+					const size_t used = 4096 - (size_t)uio_resid(uio);
-+					if (!used) {
-+						break;
-+					}
-+					for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
-+						const struct dirent *ent = (const struct dirent *)(ic_buf + at);
-+						if (!ent->d_reclen) {
-+							break;
-+						}
-+						if (ent->d_namlen > 0 && ent->d_namlen < 200 &&
-+						    !(ent->d_namlen == 1 && ent->d_name[0] == '.') &&
-+						    !(ent->d_namlen == 2 && ent->d_name[0] == '.' && ent->d_name[1] == '.')) {
-+							snprintf(ic_path, 512, "%s/%.*s", ic_dirs[d], (int)ent->d_namlen, ent->d_name);
-+							struct unlink_args req = {.path = scratch + 0xc00};
-+							int32_t res = 0;
-+							if (!copyout(ic_path, req.path, strlen(ic_path) + 1) && !unlink(p, &req, &res)) {
-+								ic_removed++;
-+							}
-+						}
-+						at += ent->d_reclen;
-+					}
-+				}
-+				if (uio) {
-+					uio_free(uio);
-+				}
-+				vnode_put(dvp);
++			for (unsigned d = 0; d < sizeof(ic_dirs) / sizeof(ic_dirs[0]); ++d) {
++				ic_removed += liuqin_purge_dir_files(p, scratch, ic_dirs[d], 0, ic_ctx);
 +			}
-+			if (ic_path) {
-+				kfree_data(ic_path, 512);
-+			}
-+			if (ic_buf) {
-+				kfree_data(ic_buf, 4096);
-+			}
++			ic_removed += liuqin_purge_var_folders_iconservices(p, scratch, ic_ctx);
 +			(void)native_gpu_addon_write(ic_marker, (const uint8_t *)"1\n", 2, 0644, ic_ctx);
-+			printf("[liuqin-icon-cache] purged=%d\n", ic_removed);
++			printf("[liuqin-icon-cache] v3 purged=%d\n", ic_removed);
 +		}
 +	}
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
- 	native_ls_store_drop(p, scratch);
+-	native_ls_store_drop(p, scratch);
++	uint32_t ls_reset = 0;
++	PE_parse_boot_argn("ls-reset", &ls_reset, sizeof(ls_reset));
++	uint64_t ls_sz = 0;
++	if (!ls_reset && liuqin_ls_store_populated(vfs_context_current(), &ls_sz)) {
++		printf("[liuqin-ls-store] kept populated csstore (%llu B)\n", (unsigned long long)ls_sz);
++	} else {
++		native_ls_store_drop(p, scratch);
++	}
+ }

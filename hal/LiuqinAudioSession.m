@@ -16,6 +16,7 @@ static pthread_mutex_t gLiuqinHookMu = PTHREAD_MUTEX_INITIALIZER;
 static int gLiuqinHookDone = 0;
 static char kLiuqinReqPolicyKey;
 static char kLiuqinReqModeKey;
+static char kLiuqinSBThirdPartyPadKey;
 
 static const double kLiuqinMaxBufDur = 1024.0 / 48000.0; // 0.0213333... s (1024 frames @ 48 kHz)
 
@@ -103,9 +104,9 @@ static void liuqinTryInstallHook(void) {
     if (mSet) {
         origSet = (SetCatIMP)method_getImplementation(mSet);
         IMP newSet = imp_implementationWithBlock(^BOOL(id self, NSString *cat, NSString *mode, NSUInteger policy, NSUInteger opts, NSError * __autoreleasing *outErr) {
-            objc_setAssociatedObject(self, &kLiuqinReqPolicyKey, @(policy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, &kLiuqinReqPolicyKey, @(policy), OBJC_ASSOCIATION_RETAIN);
             if (mode) {
-                objc_setAssociatedObject(self, &kLiuqinReqModeKey, mode, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                objc_setAssociatedObject(self, &kLiuqinReqModeKey, mode, OBJC_ASSOCIATION_COPY);
             }
             NSUInteger effPolicy = (policy == 1 || policy == 3) ? 0 : policy;
             NSString *effMode = mode;
@@ -273,31 +274,35 @@ static int gLiuqinSBHookDone = 0;
 
 static BOOL liuqinSBAppIsThirdPartyPad(id sbApp) {
     if (!sbApp) return NO;
+    NSNumber *cached = objc_getAssociatedObject(sbApp, &kLiuqinSBThirdPartyPadKey);
+    if (cached != nil) return [cached boolValue];
+    BOOL result = NO;
     SEL selInfo = sel_registerName("info");
-    if (![sbApp respondsToSelector:selInfo]) return NO;
-    id info = ((id (*)(id, SEL))objc_msgSend)(sbApp, selInfo);
-    if (!info) return NO;
-    NSURL *bundleURL = nil;
-    SEL selURL = sel_registerName("bundleURL");
-    if ([info respondsToSelector:selURL]) {
-        bundleURL = ((id (*)(id, SEL))objc_msgSend)(info, selURL);
-    }
-    NSString *path = [bundleURL path];
-    if (!path ||
-        (![path hasPrefix:@"/private/var/containers/Bundle/Application/"] &&
-         ![path hasPrefix:@"/var/containers/Bundle/Application/"])) {
-        return NO;
-    }
-    NSBundle *b = [NSBundle bundleWithURL:bundleURL];
-    id families = [b objectForInfoDictionaryKey:@"UIDeviceFamily"];
-    if ([families isKindOfClass:[NSArray class]]) {
-        for (id entry in (NSArray *)families) {
-            if ([entry respondsToSelector:@selector(intValue)] && [entry intValue] == 2) {
-                return YES;
+    if ([sbApp respondsToSelector:selInfo]) {
+        id info = ((id (*)(id, SEL))objc_msgSend)(sbApp, selInfo);
+        NSURL *bundleURL = nil;
+        SEL selURL = sel_registerName("bundleURL");
+        if (info && [info respondsToSelector:selURL]) {
+            bundleURL = ((id (*)(id, SEL))objc_msgSend)(info, selURL);
+        }
+        NSString *path = [bundleURL path];
+        if (path &&
+            ([path hasPrefix:@"/private/var/containers/Bundle/Application/"] ||
+             [path hasPrefix:@"/var/containers/Bundle/Application/"])) {
+            NSBundle *b = [NSBundle bundleWithURL:bundleURL];
+            id families = [b objectForInfoDictionaryKey:@"UIDeviceFamily"];
+            if ([families isKindOfClass:[NSArray class]]) {
+                for (id entry in (NSArray *)families) {
+                    if ([entry respondsToSelector:@selector(intValue)] && [entry intValue] == 2) {
+                        result = YES;
+                        break;
+                    }
+                }
             }
         }
     }
-    return NO;
+    objc_setAssociatedObject(sbApp, &kLiuqinSBThirdPartyPadKey, @(result), OBJC_ASSOCIATION_RETAIN);
+    return result;
 }
 
 static void liuqinTryInstallSpringBoardFullscreenFix(void) {

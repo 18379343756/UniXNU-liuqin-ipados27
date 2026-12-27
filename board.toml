@@ -314,7 +314,8 @@ thin-bezel = 1
 sleep-disabled = 1
 # Qualcomm Gunyah runs at EL2; no Apple PMGR or SEP present.
 vmm-present = 1
-"kern.maxvnodes" = 78848
+# Match UniXNU-sheng 8 GB tuning: 32768 saves ~150-180 MiB wired RAM while staying well above active vnodes.
+"kern.maxvnodes" = 32768
 
 [adt.chosen.u32]
 # SM8475 has no Apple CTRR hardware.
