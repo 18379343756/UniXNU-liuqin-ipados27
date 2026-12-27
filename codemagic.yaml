@@ -80,7 +80,8 @@ workflows:
           fi
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$PATH"
           echo "PATH=$PATH" >> "$CM_ENV"
-          if [ ! -f "$CACHE_ROOT/runtime-m52/gpuaddon.bin" ] || [ ! -f "$CACHE_ROOT/runtime-m52/owner-trust.bundle" ]; then
+          if ( [ ! -f "$CACHE_ROOT/runtime-m52/gpuaddon.bin" ] || [ ! -f "$CACHE_ROOT/runtime-m52/owner-trust.bundle" ] ) && \
+             ( [ ! -f "$CACHE_ROOT/runtime-m51/gpuaddon.bin" ] || [ ! -f "$CACHE_ROOT/runtime-m51/owner-trust.bundle" ] ); then
             if ! command -v rustup >/dev/null; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             fi
@@ -198,22 +199,28 @@ workflows:
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$HOME/.cargo/bin:$PATH"
           cd "$WORK_ROOT/UniXNU"
           CACHE_DIR="$CACHE_ROOT/runtime-m52"
+          SEED_CACHE_DIR="$CACHE_DIR"
+          if [ ! -f "$SEED_CACHE_DIR/gpuaddon.bin" ] || [ ! -f "$SEED_CACHE_DIR/owner-trust.bundle" ]; then
+            if [ -f "$CACHE_ROOT/runtime-m51/gpuaddon.bin" ] && [ -f "$CACHE_ROOT/runtime-m51/owner-trust.bundle" ]; then
+              SEED_CACHE_DIR="$CACHE_ROOT/runtime-m51"
+            fi
+          fi
           TREE_DIR="out/liuqin/ipados-27.0.1-24A446/liuqin_ipados27/tree"
           EXTRA_ARGS=()
           mkdir -p "$CACHE_DIR"
-          if [ -f "$CACHE_DIR/gpuaddon.bin" ] && [ -f "$CACHE_DIR/owner-trust.bundle" ]; then
-            echo "CACHE HIT: reusing prebuilt Turnip/Metal gpuaddon.bin & owner-trust.bundle"
-            if [ -d "$CACHE_DIR/appsync-signer" ]; then
+          if [ -f "$SEED_CACHE_DIR/gpuaddon.bin" ] && [ -f "$SEED_CACHE_DIR/owner-trust.bundle" ]; then
+            echo "CACHE HIT: reusing prebuilt Turnip/Metal gpuaddon.bin & owner-trust.bundle from $SEED_CACHE_DIR"
+            if [ -d "$SEED_CACHE_DIR/appsync-signer" ]; then
               mkdir -p "$TREE_DIR/.cache"
               rm -rf "$TREE_DIR/.cache/appsync-signer"
-              cp -R "$CACHE_DIR/appsync-signer" "$TREE_DIR/.cache/appsync-signer"
+              cp -R "$SEED_CACHE_DIR/appsync-signer" "$TREE_DIR/.cache/appsync-signer"
             fi
             AUDIO_DIR="build/liuqin-audio-hal"
             rm -rf "$AUDIO_DIR"
             python3 ../device/scripts/build-sheng-audio-hal.py "$AUDIO_DIR" arm64e-apple-ios27.0
-            python3 scripts/addon-add-dir.py "$CACHE_DIR/gpuaddon.bin" "$AUDIO_DIR/gpuaddon.bin" audio/ShengAudio.driver "$AUDIO_DIR/ShengAudio.driver"
+            python3 scripts/addon-add-dir.py "$SEED_CACHE_DIR/gpuaddon.bin" "$AUDIO_DIR/gpuaddon.bin" audio/ShengAudio.driver "$AUDIO_DIR/ShengAudio.driver"
             AUDIO_CDHASH=$(python3 -c 'import json; print(json.load(open("build/liuqin-audio-hal/trust.json"))["cdhash"])')
-            python3 scripts/trust-append-module.py "$CACHE_DIR/owner-trust.bundle" "$AUDIO_DIR/owner-trust.bundle" "$AUDIO_CDHASH"
+            python3 scripts/trust-append-module.py "$SEED_CACHE_DIR/owner-trust.bundle" "$AUDIO_DIR/owner-trust.bundle" "$AUDIO_CDHASH"
             EXTRA_ARGS+=(--gpu-addon "$AUDIO_DIR/gpuaddon.bin" --owner-trust-cache "$AUDIO_DIR/owner-trust.bundle")
           fi
           UNIXNU_ANISETTED_CACHE="$CACHE_ROOT/anisetted-deps" \

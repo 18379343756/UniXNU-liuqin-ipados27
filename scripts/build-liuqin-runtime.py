@@ -14,7 +14,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-DEVICE_ROOT = Path(__file__).resolve().parents[1]
+
+def resolve_device_root(request: dict) -> Path:
+    for candidate in (request.get('device'), os.environ.get('UNIXNU_DEVICE')):
+        if candidate:
+            p = Path(candidate).expanduser().resolve()
+            if (p / 'scripts/stage-apple-auth-store.py').is_file():
+                return p
+    return Path(__file__).resolve().parents[1]
 
 
 def main() -> None:
@@ -52,9 +59,10 @@ def main() -> None:
     cache_env = os.environ.get('UNIXNU_ANISETTED_CACHE', '').strip()
     cache_dir = Path(cache_env).expanduser().resolve() if cache_env else (out / 'anisetted-deps')
 
+    device_root = resolve_device_root(request)
     subprocess.run(
         [
-            sys.executable, str(DEVICE_ROOT / 'scripts/stage-apple-auth-store.py'),
+            sys.executable, str(device_root / 'scripts/stage-apple-auth-store.py'),
             '--unixnu', str(tree),
             '--in-addon', str(in_addon),
             '--in-trust', str(in_trust),

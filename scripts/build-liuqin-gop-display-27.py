@@ -338,7 +338,7 @@ nld_text = nld_path.read_text()
 if 'vc_console_mirror_disable' not in nld_text:
     nld_patched = False
     for method_name in ('completeCurrentSwap', 'kickSwapQueue'):
-        pat = _re.compile(rf'(void\s+(?:NativeLegacyDisplay::)?{method_name}\s*\([^)]*\)\s*\{{)')
+        pat = _re.compile(rf'(void\s+(?:NativeLegacyDisplay::)?{method_name}\s*\([^)]*\)(?:\s+override)?\s*\{{)')
         if pat.search(nld_text):
             nld_text = 'extern "C" void vc_console_mirror_disable(void);\n' + nld_text
             nld_text = pat.sub(
