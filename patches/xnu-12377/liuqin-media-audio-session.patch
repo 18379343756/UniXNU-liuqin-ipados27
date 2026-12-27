@@ -1,15 +1,15 @@
 diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c	2026-12-16 19:01:31
 +++ b/bsd/kern/kern_exec.c	2026-12-26 23:55:00
-@@ -6897,6 +6897,102 @@
+@@ -6897,6 +6897,103 @@
  		imgp->ip_envc++;
  	}
  
-+	/* Liuqin media audio-session compatibility: inject LiuqinAudioSession.dylib
-+	 * into WebKit GPU / mediaplaybackd / MobileSafari and all third-party user
-+	 * apps under /var/containers/Bundle/Application/ so LongFormAudio routes
-+	 * through ShengAudio.driver and preferredIOBufferDuration is clamped to
-+	 * <= 1024/48000s (21.33 ms), preventing AQMEIO 3.0s timeout (-66681).
++	/* Liuqin media audio-session & SpringBoard fullscreen compatibility: inject
++	 * LiuqinAudioSession.dylib into WebKit GPU / mediaplaybackd / MobileSafari,
++	 * SpringBoard, and all third-party user apps under /var/containers/Bundle/Application/
++	 * so LongFormAudio routes through ShengAudio.driver, preferredIOBufferDuration is
++	 * clamped to <= 1024/48000s (21.33 ms), and third-party iPad apps fill 1800x2880.
 +	 * Safely merges existing DYLD_INSERT_LIBRARIES via colon-append.
 +	 * Opt-out: liuqin-longform-route=1. */
 +	{
@@ -24,7 +24,8 @@ diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			    (strcmp(lq_name, "com.apple.WebKit.GPU") == 0 ||
 +			     strcmp(lq_name, "GPUExtension") == 0 ||
 +			     strcmp(lq_name, "mediaplaybackd") == 0 ||
-+			     strcmp(lq_name, "MobileSafari") == 0)) {
++			     strcmp(lq_name, "MobileSafari") == 0 ||
++			     strcmp(lq_name, "SpringBoard") == 0)) {
 +				lq_match = true;
 +			} else if (lq_exec_path != NULL &&
 +			    (strncmp(lq_exec_path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
@@ -107,7 +108,7 @@ diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 diff -ruN a/security/mac_base.c b/security/mac_base.c
 --- a/security/mac_base.c	2026-12-16 19:01:34
 +++ b/security/mac_base.c	2026-12-26 23:55:00
-@@ -88,7 +88,56 @@
+@@ -88,7 +88,57 @@
  #include <sys/proc_internal.h>
  #include <sys/kauth.h>
  #include <sys/sysproto.h>
@@ -136,7 +137,8 @@ diff -ruN a/security/mac_base.c b/security/mac_base.c
 +	    (strcmp(name, "com.apple.WebKit.GPU") == 0 ||
 +	     strcmp(name, "GPUExtension") == 0 ||
 +	     strcmp(name, "mediaplaybackd") == 0 ||
-+	     strcmp(name, "MobileSafari") == 0)) {
++	     strcmp(name, "MobileSafari") == 0 ||
++	     strcmp(name, "SpringBoard") == 0)) {
 +		return true;
 +	}
 +	vnode_t vp = NULLVP;
@@ -164,7 +166,7 @@ diff -ruN a/security/mac_base.c b/security/mac_base.c
  #include <mach/exception_types.h>
  #include <mach/vm_types.h>
  #include <mach/vm_prot.h>
-@@ -1614,6 +1664,23 @@
+@@ -1614,6 +1665,23 @@
  	}
  
  done:

@@ -19,11 +19,12 @@ static const char policy_watchdogd[]="<key>com.apple.watchdogd</key><true/>";
 // disable-jobs=<label>[,<label>...] (restricted label characters, bounded length).
 static const char policy_tail[]="</dict></plist>\n";
 // lite=1: jobs that only reach for the cellular modem, photo analysis, or telemetry and compete with SpringBoard for CPU/memory.
-// com.apple.locationd is kept enabled so Maps / CoreLocation can perform Wi-Fi BSSID positioning via WifiNet.cpp.
+// com.apple.locationd is disabled because on iPadOS 27 (24A446) it repeatedly crashes with EXC_ARM_PAC_FAIL in
+// libdispatch (_dispatch_lane_serial_drain), causing CoreLocation callers (AppStore, kgyouth, Widgets) to hang (0x8BADF00D).
 // AppleAuthStore daemons (identityservicesd, familycircled, amsengagementd, adid, passd) are kept enabled so Apple ID,
 // iCloud, App Store, and Passbook/AuthKit flows work with libunixnu_apple_auth_store.dylib + unixnu-anisetted.
 static const char lite_jobs[]=
- "com.apple.CommCenter,"
+ "com.apple.CommCenter,com.apple.locationd,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.eyereliefd,"

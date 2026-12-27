@@ -255,8 +255,126 @@ static void liuqinTryInstallClassicModeFix(void) {
         });
         method_setImplementation(mClassicMode, modeNone);
     }
+    Method mClassicForDisp = class_getInstanceMethod(appCls, sel_registerName("_classicModeForDisplayConfiguration:"));
+    if (mClassicForDisp) {
+        IMP modeNoneDisp = imp_implementationWithBlock(^NSInteger(id self, id cfg) {
+            (void)self;
+            (void)cfg;
+            return 0;
+        });
+        method_setImplementation(mClassicForDisp, modeNoneDisp);
+    }
     gLiuqinClassicHookDone = 1;
     os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: disabled UIApplication classic mode for iPad app %@", [mainBundle bundleIdentifier]);
+    pthread_mutex_unlock(&gLiuqinHookMu);
+}
+
+static int gLiuqinSBHookDone = 0;
+
+static BOOL liuqinSBAppIsThirdPartyPad(id sbApp) {
+    if (!sbApp) return NO;
+    SEL selInfo = sel_registerName("info");
+    if (![sbApp respondsToSelector:selInfo]) return NO;
+    id info = ((id (*)(id, SEL))objc_msgSend)(sbApp, selInfo);
+    if (!info) return NO;
+    NSURL *bundleURL = nil;
+    SEL selURL = sel_registerName("bundleURL");
+    if ([info respondsToSelector:selURL]) {
+        bundleURL = ((id (*)(id, SEL))objc_msgSend)(info, selURL);
+    }
+    NSString *path = [bundleURL path];
+    if (!path ||
+        (![path hasPrefix:@"/private/var/containers/Bundle/Application/"] &&
+         ![path hasPrefix:@"/var/containers/Bundle/Application/"])) {
+        return NO;
+    }
+    NSBundle *b = [NSBundle bundleWithURL:bundleURL];
+    id families = [b objectForInfoDictionaryKey:@"UIDeviceFamily"];
+    if ([families isKindOfClass:[NSArray class]]) {
+        for (id entry in (NSArray *)families) {
+            if ([entry respondsToSelector:@selector(intValue)] && [entry intValue] == 2) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void liuqinTryInstallSpringBoardFullscreenFix(void) {
+    pthread_mutex_lock(&gLiuqinHookMu);
+    if (gLiuqinSBHookDone) {
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    NSString *procName = [[NSProcessInfo processInfo] processName];
+    if (![procName isEqualToString:@"SpringBoard"]) {
+        gLiuqinSBHookDone = 1;
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    Class sbAppCls = objc_getClass("SBApplication");
+    if (!sbAppCls) {
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    int hooked = 0;
+    SEL selIsClassic = sel_registerName("isClassic");
+    Method mIsClassic = class_getInstanceMethod(sbAppCls, selIsClassic);
+    if (mIsClassic) {
+        typedef BOOL (*BoolIMP)(id, SEL);
+        BoolIMP orig = (BoolIMP)method_getImplementation(mIsClassic);
+        method_setImplementation(mIsClassic, imp_implementationWithBlock(^BOOL(id self) {
+            if (liuqinSBAppIsThirdPartyPad(self)) return NO;
+            return orig(self, selIsClassic);
+        }));
+        hooked++;
+    }
+    SEL selClassicMode = sel_registerName("_classicMode");
+    Method mClassicMode = class_getInstanceMethod(sbAppCls, selClassicMode);
+    if (mClassicMode) {
+        typedef NSInteger (*IntIMP)(id, SEL);
+        IntIMP orig = (IntIMP)method_getImplementation(mClassicMode);
+        method_setImplementation(mClassicMode, imp_implementationWithBlock(^NSInteger(id self) {
+            if (liuqinSBAppIsThirdPartyPad(self)) return 0;
+            return orig(self, selClassicMode);
+        }));
+        hooked++;
+    }
+    SEL selDefClassicMode = sel_registerName("_defaultClassicMode");
+    Method mDefClassicMode = class_getInstanceMethod(sbAppCls, selDefClassicMode);
+    if (mDefClassicMode) {
+        typedef NSInteger (*IntIMP)(id, SEL);
+        IntIMP orig = (IntIMP)method_getImplementation(mDefClassicMode);
+        method_setImplementation(mDefClassicMode, imp_implementationWithBlock(^NSInteger(id self) {
+            if (liuqinSBAppIsThirdPartyPad(self)) return 0;
+            return orig(self, selDefClassicMode);
+        }));
+        hooked++;
+    }
+    SEL selClassicFull = sel_registerName("classicAppFullScreen");
+    Method mClassicFull = class_getInstanceMethod(sbAppCls, selClassicFull);
+    if (mClassicFull) {
+        typedef BOOL (*BoolIMP)(id, SEL);
+        BoolIMP orig = (BoolIMP)method_getImplementation(mClassicFull);
+        method_setImplementation(mClassicFull, imp_implementationWithBlock(^BOOL(id self) {
+            if (liuqinSBAppIsThirdPartyPad(self)) return YES;
+            return orig(self, selClassicFull);
+        }));
+        hooked++;
+    }
+    SEL selClassicScaled = sel_registerName("classicAppScaled");
+    Method mClassicScaled = class_getInstanceMethod(sbAppCls, selClassicScaled);
+    if (mClassicScaled) {
+        typedef BOOL (*BoolIMP)(id, SEL);
+        BoolIMP orig = (BoolIMP)method_getImplementation(mClassicScaled);
+        method_setImplementation(mClassicScaled, imp_implementationWithBlock(^BOOL(id self) {
+            if (liuqinSBAppIsThirdPartyPad(self)) return NO;
+            return orig(self, selClassicScaled);
+        }));
+        hooked++;
+    }
+    gLiuqinSBHookDone = 1;
+    os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: SpringBoard SBApplication fullscreen hooks installed (%d methods)", hooked);
     pthread_mutex_unlock(&gLiuqinHookMu);
 }
 
@@ -265,13 +383,15 @@ static void liuqinOnImageAdded(const struct mach_header *mh, intptr_t slide) {
     (void)slide;
     if (!gLiuqinHookDone) liuqinTryInstallHook();
     if (!gLiuqinClassicHookDone) liuqinTryInstallClassicModeFix();
+    if (!gLiuqinSBHookDone) liuqinTryInstallSpringBoardFullscreenFix();
 }
 
 __attribute__((constructor))
 static void liuqinAudioSessionInit(void) {
     liuqinTryInstallHook();
     liuqinTryInstallClassicModeFix();
-    if (!gLiuqinHookDone || !gLiuqinClassicHookDone) {
+    liuqinTryInstallSpringBoardFullscreenFix();
+    if (!gLiuqinHookDone || !gLiuqinClassicHookDone || !gLiuqinSBHookDone) {
         _dyld_register_func_for_add_image(liuqinOnImageAdded);
     }
 }

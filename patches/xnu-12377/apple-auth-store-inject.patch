@@ -16,7 +16,7 @@ matches an enabled rule's exact code-signing identity.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7015,6 +7015,222 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7016,6 +7016,222 @@ exec_extract_strings(struct image_params *imgp)
  		}
  	}
  
@@ -242,7 +242,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 diff --git a/security/mac_base.c b/security/mac_base.c
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -155,6 +155,7 @@
+@@ -156,6 +156,7 @@
  #endif
  
  #include <libkern/section_keywords.h>
@@ -250,7 +250,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
  
  /*
   * define MB_DEBUG to display run-time debugging information
-@@ -1699,5 +1700,147 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1700,5 +1701,147 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  			}
  		}
  	}
