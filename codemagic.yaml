@@ -80,7 +80,7 @@ workflows:
           fi
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$PATH"
           echo "PATH=$PATH" >> "$CM_ENV"
-          if [ ! -f "$CACHE_ROOT/runtime-m53/gpuaddon.bin" ] || [ ! -f "$CACHE_ROOT/runtime-m53/owner-trust.bundle" ]; then
+          if [ ! -f "$CACHE_ROOT/runtime-m53/gpuaddon.bin" ] && [ ! -f "$CACHE_ROOT/runtime-m52/gpuaddon.bin" ]; then
             if ! command -v rustup >/dev/null; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             fi
@@ -189,6 +189,11 @@ workflows:
           set -eo pipefail
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$HOME/.cargo/bin:$PATH"
           cd "$WORK_ROOT/UniXNU"
+          for vfr_mk in refer/edk2/BaseTools/Source/C/VfrCompile/GNUmakefile out/liuqin/*/*/tree/refer/edk2/BaseTools/Source/C/VfrCompile/GNUmakefile; do
+            if [ -f "$vfr_mk" ] && ! grep -q '^\.NOTPARALLEL:' "$vfr_mk"; then
+              printf '\n.NOTPARALLEL:\n' >> "$vfr_mk"
+            fi
+          done
           ./unixnu build package -D ../device
           ./unixnu build firmware -D ../device --uefi ../uefi-sheng
 
@@ -198,10 +203,20 @@ workflows:
           export PATH="$(brew --prefix python@3.13)/libexec/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$HOME/.cargo/bin:$PATH"
           cd "$WORK_ROOT/UniXNU"
           CACHE_DIR="$CACHE_ROOT/runtime-m53"
+          mkdir -p "$CACHE_DIR"
+          if [ ! -f "$CACHE_DIR/gpuaddon.bin" ] || [ ! -f "$CACHE_DIR/owner-trust.bundle" ]; then
+            if [ -f "$CACHE_ROOT/runtime-m52/gpuaddon.bin" ] && [ -f "$CACHE_ROOT/runtime-m52/owner-trust.bundle" ]; then
+              cp "$CACHE_ROOT/runtime-m52/gpuaddon.bin" "$CACHE_DIR/gpuaddon.bin"
+              cp "$CACHE_ROOT/runtime-m52/owner-trust.bundle" "$CACHE_DIR/owner-trust.bundle"
+              if [ -d "$CACHE_ROOT/runtime-m52/appsync-signer" ]; then
+                rm -rf "$CACHE_DIR/appsync-signer"
+                cp -R "$CACHE_ROOT/runtime-m52/appsync-signer" "$CACHE_DIR/appsync-signer"
+              fi
+            fi
+          fi
           SEED_CACHE_DIR="$CACHE_DIR"
           TREE_DIR="out/liuqin/ipados-27.0.1-24A446/liuqin_ipados27/tree"
           EXTRA_ARGS=()
-          mkdir -p "$CACHE_DIR"
           if [ -f "$SEED_CACHE_DIR/gpuaddon.bin" ] && [ -f "$SEED_CACHE_DIR/owner-trust.bundle" ]; then
             echo "CACHE HIT: reusing prebuilt Turnip/Metal gpuaddon.bin & owner-trust.bundle from $SEED_CACHE_DIR"
             if [ -d "$SEED_CACHE_DIR/appsync-signer" ]; then
