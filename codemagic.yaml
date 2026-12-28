@@ -1,4 +1,4 @@
-workflows:
+﻿workflows:
   liuqin-ipados27-full:
     name: "liuqin iPadOS 27.0.1 full build (boot.img)"
     instance_type: mac_mini_m2
