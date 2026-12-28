@@ -6027,6 +6027,7 @@ hook_asd_start_purchase(id self, SEL _cmd, id purchase, id handler)
 
 static NSString *rw_anisette_configured_url(void);
 static void rw_dd_capture_purchase_bag(id bag);
+static void rw_dd_capture_purchase_account(id acct);
 
 static id (*orig_ams_encode_purchase)(id, SEL);
 static id
@@ -6051,13 +6052,8 @@ hook_ams_encode_purchase(id self, SEL _cmd)
 		if ([info respondsToSelector:acctSel]) {
 			id acctObj = ((id (*)(id, SEL))objc_msgSend)(info, acctSel);
 			has_acct = (acctObj != nil) ? 1 : 0;
-			if (g_is_appstored && acctObj != nil) {
-				uint64_t encDsid = rw_account_extract_dsid(acctObj);
-				if (encDsid > 0ULL) {
-					pthread_mutex_lock(&g_dd_cache_mu);
-					g_dd_dsid = encDsid;
-					pthread_mutex_unlock(&g_dd_cache_mu);
-				}
+			if (acctObj != nil) {
+				rw_dd_capture_purchase_account(acctObj);
 			}
 		}
 		SEL freeSel = sel_registerName("isFree");
@@ -10871,6 +10867,8 @@ hook_aa_login_acct_parse(id self, SEL _cmd, NSInteger httpStatus, id responseBod
  * ONLY these two token-exchange requests keeps all other setup.icloud.com,
  * AppStore, appstored, and cloudd traffic 100% native iOS.
  */
+static NSString *rw_dd_collect_safe_key_csv(NSArray *keys, bool (*filter_fn)(const char *));
+
 static bool
 rw_align_aa_body_plist_dict(NSMutableDictionary *md, NSString *didStr, NSString *srlStr, int depth)
 {
@@ -11982,6 +11980,20 @@ rw_dd_capture_purchase_bag(id bag)
 	pthread_mutex_lock(&g_dd_cache_mu);
 	g_dd_win_buy_bag = bag;
 	pthread_mutex_unlock(&g_dd_cache_mu);
+}
+
+static void
+rw_dd_capture_purchase_account(id acct)
+{
+	if (!g_is_appstored || acct == nil) {
+		return;
+	}
+	uint64_t encDsid = rw_account_extract_dsid(acct);
+	if (encDsid > 0ULL) {
+		pthread_mutex_lock(&g_dd_cache_mu);
+		g_dd_dsid = encDsid;
+		pthread_mutex_unlock(&g_dd_cache_mu);
+	}
 }
 
 static bool
