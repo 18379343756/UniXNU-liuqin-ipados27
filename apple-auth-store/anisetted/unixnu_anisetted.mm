@@ -19,6 +19,7 @@
 //       GET  /health                                              -> daemon & profile status
 
 #import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <Security/Security.h>
 #include <apple_auth/core.hpp>
 #include <apple_auth/store_core.hpp>
@@ -889,6 +890,53 @@ struct AnisetteState {
         }
     }
 
+    std::string derive_nac_serial_locked(void) const {
+        const std::string ov_paths[2] = {
+            "/private/var/db/fuxi-nac-identity.json",
+            state_dir + "/nac_identity.json",
+        };
+        for (const auto &ovp : ov_paths) {
+            std::vector<uint8_t> ob;
+            if (!read_whole_file(ovp, ob, 16384u)) continue;
+            id oobj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:ob.data() length:ob.size()]
+                                                      options:0
+                                                        error:nil];
+            if ([oobj isKindOfClass:[NSDictionary class]]) {
+                id sn = ((NSDictionary *)oobj)[@"serial_number"];
+                if ([sn isKindOfClass:[NSString class]]) {
+                    const char *cs = [(NSString *)sn UTF8String];
+                    if (cs != NULL && strlen(cs) >= 8u && strlen(cs) < 32u) {
+                        return std::string(cs);
+                    }
+                }
+            }
+        }
+        std::string hw_hex_str = bytes_to_hex(hw.data(), hw.size(), false);
+        std::string seed = hw_hex_str + ":" + device_id;
+        if (seed.size() > 1u && !hw_hex_str.empty() && !device_id.empty()) {
+            uint8_t d[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256(seed.data(), (CC_LONG)seed.size(), d);
+            static const char kB34[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+            static const char kWk[]  = "123456789CDFGHJKLMNPQRSTVW";
+            char yr_ser = (d[0] & 1u) ? 'T' : 'S';
+            char wk_ser = kWk[d[1] % 26u];
+            char sbuf[24];
+            snprintf(sbuf, sizeof(sbuf), "C02%c%c%c%c%cGTFM",
+                     yr_ser, wk_ser,
+                     kB34[d[2] % 34u], kB34[d[3] % 34u], kB34[d[4] % 34u]);
+            return std::string(sbuf);
+        }
+        return "C02SM0A0GTFM";
+    }
+
+    void sync_public_nac_serial_locked(void) const {
+        std::string sn = derive_nac_serial_locked();
+        if (sn.size() < 8u) return;
+        std::string line = sn + "\n";
+        (void)atomic_write_file("/private/var/db/unixnu-auth/nac_serial.txt",
+                                line.data(), line.size(), 0644);
+    }
+
     bool save_meta_locked(void) const {
         NSDictionary *d = @{
             @"hw_hex": safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
@@ -899,7 +947,9 @@ struct AnisetteState {
         };
         NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
         if (!json.length) return false;
-        return atomic_write_file(meta_path(), json.bytes, json.length, 0600);
+        bool ok = atomic_write_file(meta_path(), json.bytes, json.length, 0600);
+        sync_public_nac_serial_locked();
+        return ok;
     }
 
     void load_from_disk_locked(void) {
@@ -931,6 +981,7 @@ struct AnisetteState {
         if ([ri isKindOfClass:[NSString class]] && ri.length > 0) {
             routing_info = ri.UTF8String;
         }
+        sync_public_nac_serial_locked();
 
         std::vector<uint8_t> pb;
         if (read_whole_file(prof_path(), pb, 65536u)) {
@@ -972,13 +1023,14 @@ struct AnisetteState {
                 os_log_error(g_log, "unixnu-anisetted: served GSA OTP #%llu (mdLen=%zu mdmLen=%zu rinfo=%{public}s)",
                              (unsigned long long)gsa_hits, otp.size(), mid.size(), routing_info.c_str());
             }
+            std::string nac_srl = derive_nac_serial_locked();
             NSDictionary *d = @{
                 @"ok": @YES,
                 @"X-Apple-I-MD": safe_nsstr(otp.c_str(), @""),
                 @"X-Apple-I-MD-M": safe_nsstr(mid.c_str(), @""),
                 @"X-Apple-I-MD-RINFO": safe_nsstr(routing_info.c_str(), @FUXI_ANI_DEFAULT_RINFO),
                 @"X-Apple-I-MD-LU": safe_nsstr(local_user_hash.c_str(), @""),
-                @"X-Apple-I-SRL-NO": @"0",
+                @"X-Apple-I-SRL-NO": safe_nsstr(nac_srl.c_str(), @"C02SM0A0GTFM"),
                 @"X-Apple-I-Client-Time": safe_nsstr(now.c_str(), @""),
                 @"X-Apple-I-TimeZone": @"UTC",
                 @"X-Apple-Locale": @"en_US",
