@@ -68,6 +68,7 @@ void sheng_battmgr_init(ShengBattmgr *b)
     b->keyboard_wanted = b->keyboard_acked = b->keyboard_in_flight = -1;
     b->thermal_wanted = b->thermal_acked = b->thermal_in_flight = -1;
     b->thermal_remove_wanted = b->thermal_remove_acked = b->thermal_remove_in_flight = -1;
+    b->blank_wanted = b->blank_acked = b->blank_in_flight = -1;
 }
 
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached)
@@ -83,7 +84,8 @@ int sheng_battmgr_busy(const ShengBattmgr *b)
 {
     if (!b) return 0;
     return b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 ||
-           b->thermal_in_flight >= 0 || b->thermal_remove_in_flight >= 0 || b->fcc_in_flight != 0u;
+           b->thermal_in_flight >= 0 || b->thermal_remove_in_flight >= 0 ||
+           b->blank_in_flight >= 0 || b->fcc_in_flight != 0u;
 }
 
 uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b)
@@ -129,6 +131,20 @@ void sheng_battmgr_set_thermal_remove(ShengBattmgr *b, int enable)
     b->thermal_remove_tries = 0;
 }
 
+void sheng_battmgr_set_panel_blank(ShengBattmgr *b, int blank)
+{
+    if (!b) return;
+    const int8_t val = blank < 0 ? (int8_t)-1 : (blank ? (int8_t)1 : (int8_t)0);
+    if (val < 0) {
+        b->blank_wanted = -1;
+        b->blank_tries = 0;
+        return;
+    }
+    if (b->blank_wanted == val && b->blank_acked == val) return;
+    b->blank_wanted = val;
+    b->blank_tries = 0;
+}
+
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
 {
     if (!b) return;
@@ -151,6 +167,8 @@ void sheng_battmgr_reset_thermal_ack(ShengBattmgr *b)
     b->thermal_tries = 0;
     b->thermal_remove_acked = -1;
     b->thermal_remove_tries = 0;
+    b->blank_acked = -1;
+    b->blank_tries = 0;
     b->fcc_acked = 0u;
     b->fcc_tries = 0;
 }
@@ -190,6 +208,7 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
     if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
     b->thermal_tries = 0;
     b->thermal_remove_tries = 0;
+    b->blank_tries = 0;
     b->fcc_tries = 0;
     b->slow_due = slow || !(b->valid & (UINT64_C(1) << BmFull));
     b->cursor = 0;
@@ -233,6 +252,17 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->thermal_remove_in_flight = (int8_t)val;
         b->thermal_remove_acked = -1;
         b->thermal_remove_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->blank_wanted >= 0 && b->blank_wanted != b->blank_acked && b->blank_tries < 3) {
+        const uint32_t val = b->blank_wanted ? 1u : 0u;
+        header(out, SHENG_BATTMGR_OP_BOARD_SET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_XM_PROP_FB_BLANK_STATE);
+        put32(out + 20, val);
+        b->blank_in_flight = (int8_t)val;
+        b->blank_acked = -1;
+        b->blank_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < 3) {
@@ -305,6 +335,7 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
     if (b->thermal_in_flight >= 0) {b->thermal_in_flight = -1; b->thermal_result = -60; b->timeouts++; return;}
     if (b->thermal_remove_in_flight >= 0) {b->thermal_remove_in_flight = -1; b->timeouts++; return;}
+    if (b->blank_in_flight >= 0) {b->blank_in_flight = -1; b->blank_result = -60; b->timeouts++; return;}
     if (b->fcc_in_flight != 0u) {b->fcc_in_flight = 0u; b->fcc_result = -60; b->timeouts++; return;}
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
@@ -366,6 +397,13 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
             if (!res) b->thermal_remove_acked = b->thermal_remove_in_flight;
             else b->errors++;
             b->thermal_remove_in_flight = -1;
+            return BmAnswer;
+        }
+        if (prop == SHENG_BATTMGR_XM_PROP_FB_BLANK_STATE && b->blank_in_flight >= 0) {
+            b->blank_result = res;
+            if (!res) {b->blank_acked = b->blank_in_flight; b->blank_sets++;}
+            else b->errors++;
+            b->blank_in_flight = -1;
             return BmAnswer;
         }
         b->ignored++;

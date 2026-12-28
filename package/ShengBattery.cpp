@@ -42,6 +42,11 @@ extern "C" int qcom_ucsi_data_host(void) __attribute__((weak_import));
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
+// Non-zero while external power is connected (or during the post-ADSP-wake grace window) so IOPMrootDomain::checkSystemSleepAllowed
+// keeps XNU out of ArmCpuSleep (preserving ADSP GLINK, UCSI, 67W MiPPS auth, and thermal regulation while the screen is blanked).
+extern "C" {volatile int32_t native_charger_online_hold = 0;}
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed), [1] percent, [2] mV,
 // [3] mA, [4] temperature (raw), [5] flags (bit 0 present, 1 external, 2 charging, 3 full, 4 notifications enabled), [6] refresh
 // cycles, [7] answers, [8] timeouts | errors << 16, [9] notifications, [10] USB type (raw), [11] full mAh, [12] design mAh,
@@ -59,11 +64,22 @@ extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
 
 namespace {
-// The keyboard thread only writes atomics. This service and its event source live for the platform lifetime.
+// The keyboard/backlight/sleep threads only write atomics. This service and its event source live for the platform lifetime.
 volatile int gKeyboardAttached = -1;
+volatile int gPanelBlankOverride = -1;
+volatile uint64_t gAdspWakeHoldUntilMs = 0ULL;
+volatile uint32_t gForceRefreshWanted = 0u;
 IOInterruptEventSource *volatile gKeyboardInbox;
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = 10000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint64_t kAdspWakeGraceMs = 15000ULL;
 uint64_t chargeNowMs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000ULL;}
+bool currentPanelBlank() {
+    const int ov = __atomic_load_n(&gPanelBlankOverride, __ATOMIC_ACQUIRE);
+    if (ov >= 0) return ov != 0;
+    if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return true;
+    if (&native_backlight_stats && native_backlight_stats[0] >= 4 && native_backlight_stats[2] == 0) return true;
+    return false;
+}
 void chargeRandom(void *bytes, uint32_t count) {
     uint8_t *p = static_cast<uint8_t *>(bytes);
     while (count) {
@@ -90,7 +106,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     ShengChargeAuth auth;
     ShengChargeThermal thermal;
-    bool chargeAuthEnabled = true, thermalWriteEnabled = true, thermalRemoveEnabled = false;
+    bool chargeAuthEnabled = true, thermalWriteEnabled = true, thermalRemoveEnabled = true;
     bool cableKnown = false, usbDisconnected = false, lastAdapterVerified = false, lastExternal = false;
     uint32_t cableGeneration = 0;
     uint64_t lastThermalMs = 0, lastChargeSig = ~0ULL, lastTelemetrySig = ~0ULL;
@@ -252,7 +268,16 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_stats[14] = (int32_t)(bm.limit_sets | bm.limit_tries << 8 | (uint32_t)(bm.limit_port & 0xff) << 16);
         native_charger_stats[15] = bm.limit_result;
     }
+    void syncSleepHold(bool externalKnown, bool external) {
+        const uint64_t until = __atomic_load_n(&gAdspWakeHoldUntilMs, __ATOMIC_ACQUIRE);
+        const bool inGrace = until != 0ULL && chargeNowMs() < until;
+        const bool usbOnline = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0;
+        const int32_t want = (external || usbOnline || (!externalKnown && inGrace) || inGrace) ? 1 : 0;
+        __atomic_store_n(&native_charger_online_hold, want, __ATOMIC_RELEASE);
+    }
     void stepThermal(const ShengBatterySnapshot &s) {
+        const bool panelOff = currentPanelBlank();
+        sheng_battmgr_set_panel_blank(&bm, panelOff ? 1 : 0);
         if (!chargeAuthEnabled || !thermalWriteEnabled) return;
         const uint64_t now = chargeNowMs();
         const uint32_t dt = lastThermalMs && now >= lastThermalMs ? (uint32_t)(now - lastThermalMs) : SHENG_CT_POLL_MS;
@@ -264,21 +289,22 @@ class ShengBattery : public IOPMPowerSource {
         in.usb_mc = SHENG_CT_TEMP_NONE;
         in.usb_valid = 0u;
         in.external = s.external ? 1u : 0u;
-        in.panel_off = 0u;
+        in.panel_off = panelOff ? 1u : 0u;
         in.gpu_busy_pm = 0u;
         in.dt_ms = dt;
         in.max_level = maxLevel;
         ShengCtOutput out = {};
         sheng_ct_step(&thermal, &in, &out);
         // If ADSP is still stuck at its boot thermal/FCC cap (e.g. 2000000 uA) while we want
-        // full 67W charging, ensure both prop 10 (thermal level) and prop 12 (FCC uA) are written.
+        // full 67W charging, ensure prop 10 (thermal level), prop 12 (FCC uA), and XM_PROP_THERMAL_REMOVE (0x53) are written.
         const bool liftNeeded = s.external && out.thermal_level == 0u &&
             ((bm.valid >> BmThermalLevel) & 1u) && bm.value[BmThermalLevel] > 0 &&
             bm.value[BmThermalLevel] < 6000000 && bm.thermal_acked != 0;
         const bool fccLiftNeeded = s.external && out.fcc_ua >= 6000000u &&
             ((bm.valid >> BmChargeCurrent) & 1u) && bm.value[BmChargeCurrent] > 0 &&
             bm.value[BmChargeCurrent] < 6000000 && bm.fcc_acked != out.fcc_ua;
-        if (out.write_due || liftNeeded || fccLiftNeeded) {
+        const bool trLiftNeeded = thermalRemoveEnabled && s.external && bm.thermal_remove_acked != 1;
+        if (out.write_due || liftNeeded || fccLiftNeeded || trLiftNeeded) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
             sheng_battmgr_set_fcc_ua(&bm, out.fcc_ua);
             if (thermalRemoveEnabled) {
@@ -370,6 +396,9 @@ class ShengBattery : public IOPMPowerSource {
                 put("FccSets", bm.fcc_sets);
                 put("FccResult", bm.fcc_result);
                 put("ThermalRemove", thermalRemoveEnabled ? 1 : 0);
+                put("PanelBlank", currentPanelBlank() ? 1 : 0);
+                put("PanelBlankSets", bm.blank_sets);
+                put("SleepHold", __atomic_load_n(&native_charger_online_hold, __ATOMIC_ACQUIRE));
                 put("ThermalLevel", thermalLvl);
                 put("ThermalSets", bm.thermal_sets);
                 put("ThermalResult", bm.thermal_result);
@@ -394,6 +423,7 @@ class ShengBattery : public IOPMPowerSource {
     void publish() {
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
+        syncSleepHold(s.source_known != 0, s.external != 0);
         setBatteryInstalled(s.present);
         if (s.source_known) {
             setExternalConnected(s.external);
@@ -568,11 +598,19 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_ct_init(&self->thermal);
                 self->lastThermalMs = 0;
                 self->cableKnown = self->usbDisconnected = self->lastAdapterVerified = self->lastExternal = false;
+                self->syncSleepHold(true, false);
             }
         }
         const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
         if (self->wasUp && attached >= 0) {
             sheng_battmgr_keyboard(&self->bm, attached);
+            self->pump();
+        }
+        if (self->wasUp) {
+            sheng_battmgr_set_panel_blank(&self->bm, currentPanelBlank() ? 1 : 0);
+            if (__atomic_exchange_n(&gForceRefreshWanted, 0u, __ATOMIC_ACQ_REL)) {
+                sheng_battmgr_refresh(&self->bm, 0);
+            }
             self->pump();
         }
         for (;;) {
@@ -615,6 +653,9 @@ class ShengBattery : public IOPMPowerSource {
                     sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
                     self->authTimer->cancelTimeout();
                     sheng_battmgr_reset_thermal_ack(&self->bm);
+                    self->syncSleepHold(true, false);
+                } else {
+                    self->syncSleepHold(true, true);
                 }
             }
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
@@ -662,7 +703,7 @@ public:
         uint32_t thermalWrite = 1;
         PE_parse_boot_argn("charge-thermal-write", &thermalWrite, sizeof thermalWrite);
         thermalWriteEnabled = thermalWrite != 0;
-        uint32_t thermalRemove = 0;
+        uint32_t thermalRemove = 1;
         PE_parse_boot_argn("charge-thermal-remove", &thermalRemove, sizeof thermalRemove);
         thermalRemoveEnabled = thermalRemove != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
@@ -717,6 +758,20 @@ extern "C" void sheng_battery_start(void) {
 // Nonblocking handoff; PMIC requests stay on the battery work loop and share its one-request queue.
 extern "C" void sheng_battery_keyboard_attached(int attached) {
     __atomic_store_n(&gKeyboardAttached, attached ? 1 : 0, __ATOMIC_RELEASE);
+    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+extern "C" void sheng_battery_panel_blank(int blank) {
+    __atomic_store_n(&gPanelBlankOverride, blank ? 1 : 0, __ATOMIC_RELEASE);
+    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+extern "C" void native_charger_kick_refresh(void) {
+    __atomic_store_n(&gAdspWakeHoldUntilMs, chargeNowMs() + kAdspWakeGraceMs, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_charger_online_hold, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gForceRefreshWanted, 1u, __ATOMIC_RELEASE);
     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
 }

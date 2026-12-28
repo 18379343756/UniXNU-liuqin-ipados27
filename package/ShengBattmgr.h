@@ -27,6 +27,7 @@ extern "C" {
 #define SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX 11u  /* BATT_CHG_CTRL_LIM_MAX */
 #define SHENG_BATTMGR_PROP_CHARGE_CURRENT 12u     /* BATT_CONSTANT_CURRENT (uA) */
 #define SHENG_BATTMGR_XM_PROP_THERMAL_REMOVE 0x53u /* XM_PROP_THERMAL_REMOVE (liuqin-t-oss) */
+#define SHENG_BATTMGR_XM_PROP_FB_BLANK_STATE 0x57u /* XM_PROP_FB_BLANK_STATE (87, liuqin-t-oss: 1=blank, 0=unblank) */
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_THERMAL_MAX_DEFAULT 15u
 #define SHENG_BATTMGR_FCC_MIN_UA 300000u
@@ -72,6 +73,10 @@ typedef struct {
     int32_t thermal_result;
     int8_t thermal_remove_wanted, thermal_remove_acked, thermal_remove_in_flight;
     uint8_t thermal_remove_tries;
+    int8_t blank_wanted, blank_acked, blank_in_flight; /* -1 unknown, 0 unblanked, 1 blanked */
+    uint8_t blank_tries;
+    uint32_t blank_sets;
+    int32_t blank_result;
     uint32_t fcc_wanted, fcc_acked, fcc_in_flight;
     uint8_t fcc_tries;
     uint32_t fcc_sets;
@@ -106,6 +111,7 @@ int sheng_battmgr_busy(const ShengBattmgr *b);
 uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
 void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
 void sheng_battmgr_set_thermal_remove(ShengBattmgr *b, int enable);
+void sheng_battmgr_set_panel_blank(ShengBattmgr *b, int blank);
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
 void sheng_battmgr_reset_thermal_ack(ShengBattmgr *b);
 

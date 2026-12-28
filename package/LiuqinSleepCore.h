@@ -14,9 +14,11 @@ typedef struct {
     int     (*usb_active)(void);  /* optional; non-zero while USB is attached/online */
     volatile uint32_t armed;      /* 1 between prepare and restore */
     volatile uint32_t prepares, restores, nested_prepare, stray_restore;
-    volatile uint32_t wake_power, wake_wifi, wake_usb, reject_other_intid, reject_spmi_not_power;
+    volatile uint32_t wake_power, wake_wifi, wake_usb, wake_adsp;
+    volatile uint32_t reject_other_intid, reject_spmi_not_power;
     volatile uint32_t last_masked, last_restored, last_intid;
     uint32_t wifi_intid[2];       /* optional PCIe0 MSI INTIDs (172, 173) for WoWLAN wake */
+    uint32_t adsp_intid;          /* optional ADSP IPCC INTID (261 = 32 + 229) for charger-attach wake */
 } ls_state_t;
 
 static inline void ls_init(ls_state_t *s, ss_mmio_t io, uint32_t flags, int (*power_check)(void))
@@ -33,6 +35,7 @@ static inline void ls_init(ls_state_t *s, ss_mmio_t io, uint32_t flags, int (*po
     s->wake_power = 0u;
     s->wake_wifi = 0u;
     s->wake_usb = 0u;
+    s->wake_adsp = 0u;
     s->reject_other_intid = 0u;
     s->reject_spmi_not_power = 0u;
     s->last_masked = 0u;
@@ -40,12 +43,18 @@ static inline void ls_init(ls_state_t *s, ss_mmio_t io, uint32_t flags, int (*po
     s->last_intid = 0u;
     s->wifi_intid[0] = 0u;
     s->wifi_intid[1] = 0u;
+    s->adsp_intid = 0u;
 }
 
 static inline void ls_enable_wifi_wake(ls_state_t *s, uint32_t intid0, uint32_t intid1)
 {
     s->wifi_intid[0] = intid0;
     s->wifi_intid[1] = intid1;
+}
+
+static inline void ls_enable_adsp_wake(ls_state_t *s, uint32_t intid)
+{
+    s->adsp_intid = intid;
 }
 
 static inline void ls_set_usb_active(ls_state_t *s, int (*usb_active)(void))
@@ -69,6 +78,10 @@ static inline int ls_should_wake(ls_state_t *s, uint32_t intid)
     s->last_intid = intid;
     if (s->usb_active != NULL && s->usb_active() != 0) {
         s->wake_usb = s->wake_usb + 1u;
+        return 1;
+    }
+    if (s->adsp_intid != 0u && intid == s->adsp_intid) {
+        s->wake_adsp = s->wake_adsp + 1u;
         return 1;
     }
     if ((s->wifi_intid[0] != 0u && intid == s->wifi_intid[0]) ||

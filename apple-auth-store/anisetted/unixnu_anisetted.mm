@@ -64,7 +64,8 @@
 #define FUXI_ANI_DEFAULT_STATE_DIR "/private/var/db/unixnu-auth/adi"
 #define FUXI_ANI_PROFILE_NAME      "adi.pb"
 #define FUXI_ANI_STORE_PROF_NAME   "adi.pb"
-#define FUXI_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define FUXI_ANI_PROV_CLIENT_INFO  "<MacBookPro16,1> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define FUXI_ANI_IDENTITY_VER      2
 #define FUXI_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
 #define FUXI_ANI_PROV_APP_NAME     "Setup"
 #define FUXI_ANI_STORE_USER_AGENT  "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
@@ -876,7 +877,14 @@ struct AnisetteState {
 
     void ensure_identity_locked(void) {
         if (device_id.empty() || local_user_hash.empty()) {
-            arc4random_buf(hw.data(), hw.size());
+            uint8_t nic_tail[3];
+            arc4random_buf(nic_tail, sizeof(nic_tail));
+            hw[0] = 0x3Cu;
+            hw[1] = 0x22u;
+            hw[2] = 0xFBu;
+            hw[3] = nic_tail[0];
+            hw[4] = nic_tail[1];
+            hw[5] = nic_tail[2];
             uint8_t lu_raw[32];
             arc4random_buf(lu_raw, sizeof(lu_raw));
             local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
@@ -918,15 +926,15 @@ struct AnisetteState {
             CC_SHA256(seed.data(), (CC_LONG)seed.size(), d);
             static const char kB34[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
             static const char kWk[]  = "123456789CDFGHJKLMNPQRSTVW";
-            char yr_ser = (d[0] & 1u) ? 'T' : 'S';
+            char yr_ser = (d[0] & 1u) ? 'C' : 'Z';
             char wk_ser = kWk[d[1] % 26u];
             char sbuf[24];
-            snprintf(sbuf, sizeof(sbuf), "C02%c%c%c%c%cGTFM",
+            snprintf(sbuf, sizeof(sbuf), "C02%c%c%c%c%cMD6N",
                      yr_ser, wk_ser,
                      kB34[d[2] % 34u], kB34[d[3] % 34u], kB34[d[4] % 34u]);
             return std::string(sbuf);
         }
-        return "C02SM0A0GTFM";
+        return "C02ZM0A0MD6N";
     }
 
     void sync_public_nac_serial_locked(void) const {
@@ -939,6 +947,7 @@ struct AnisetteState {
 
     bool save_meta_locked(void) const {
         NSDictionary *d = @{
+            @"identity_ver": @(FUXI_ANI_IDENTITY_VER),
             @"hw_hex": safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
             @"device_id": safe_nsstr(device_id.c_str(), @""),
             @"local_user_hash": safe_nsstr(local_user_hash.c_str(), @""),
@@ -965,9 +974,31 @@ struct AnisetteState {
         NSString *lu = d[@"local_user_hash"];
         NSString *sg = d[@"store_guid"];
         NSString *ri = d[@"rinfo"];
+        id verObj = d[@"identity_ver"];
+        int idVer = [verObj respondsToSelector:@selector(intValue)] ? [verObj intValue] : 1;
         if (![hwHex isKindOfClass:[NSString class]] ||
             ![devId isKindOfClass:[NSString class]] ||
             ![lu isKindOfClass:[NSString class]]) {
+            return;
+        }
+        if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
+            store_guid = sg.UTF8String;
+        }
+        if (idVer < FUXI_ANI_IDENTITY_VER) {
+            /* One-time migration from v1 (dropped MacBookPro13,3 + random non-OUI MAC) to
+             * v2 (Tahoe-supported MacBookPro16,1 + unified Apple OUI 3C:22:FB MAC).
+             * Preserve store_guid + Store AMD/MD profiles where possible, rotate GSA device_id + hw. */
+            device_id.clear();
+            local_user_hash.clear();
+            profile.reset();
+            store_profile.reset();
+            (void)unlink(prof_path().c_str());
+            (void)unlink(store_prof_path().c_str());
+            ensure_dir_tree(state_dir);
+            ensure_identity_locked();
+            (void)save_meta_locked();
+            os_log_error(g_log, "unixnu-anisetted: migrated identity v%d -> v%d (MacBookPro16,1, dev=%{public}.8s)",
+                         idVer, FUXI_ANI_IDENTITY_VER, device_id.c_str());
             return;
         }
         apple_auth::HardwareId parsed_hw{};
@@ -975,9 +1006,6 @@ struct AnisetteState {
         hw = parsed_hw;
         device_id = devId.UTF8String;
         local_user_hash = lu.UTF8String;
-        if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
-            store_guid = sg.UTF8String;
-        }
         if ([ri isKindOfClass:[NSString class]] && ri.length > 0) {
             routing_info = ri.UTF8String;
         }
@@ -1030,7 +1058,7 @@ struct AnisetteState {
                 @"X-Apple-I-MD-M": safe_nsstr(mid.c_str(), @""),
                 @"X-Apple-I-MD-RINFO": safe_nsstr(routing_info.c_str(), @FUXI_ANI_DEFAULT_RINFO),
                 @"X-Apple-I-MD-LU": safe_nsstr(local_user_hash.c_str(), @""),
-                @"X-Apple-I-SRL-NO": safe_nsstr(nac_srl.c_str(), @"C02SM0A0GTFM"),
+                @"X-Apple-I-SRL-NO": safe_nsstr(nac_srl.c_str(), @"C02ZM0A0MD6N"),
                 @"X-Apple-I-Client-Time": safe_nsstr(now.c_str(), @""),
                 @"X-Apple-I-TimeZone": @"UTC",
                 @"X-Apple-Locale": @"en_US",

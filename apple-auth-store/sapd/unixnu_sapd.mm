@@ -1227,6 +1227,7 @@ struct NacService {
     int64_t  nac_established_ms = 0;
     std::vector<uint8_t> cached_cert;
     std::string client_info;
+    std::string loaded_state_sig;
 
     uint64_t signed_count = 0;
     uint64_t handshake_count = 0;
@@ -1353,12 +1354,24 @@ struct NacService {
         snprintf(dst, dst_sz, "%s", s);
     }
 
+    std::string read_current_state_sig() const {
+        NSDictionary *st = read_json_dict(state_dir + "/state.json");
+        if (!st) return "";
+        NSString *devId = [st[@"device_id"] isKindOfClass:NSString.class] ? st[@"device_id"] : @"";
+        NSString *hwHex = [st[@"hw_hex"] isKindOfClass:NSString.class] ? st[@"hw_hex"] : @"";
+        std::string s;
+        if (hwHex.UTF8String) s += hwHex.UTF8String;
+        s += ":";
+        if (devId.UTF8String) s += devId.UTF8String;
+        return s;
+    }
+
     void load_identity(fuxi_nac_identity_t &id, std::string &src_out) const {
         fuxi_nac_identity_default(&id);
         src_out = "default";
 
-        // 1. Align NAC identity with fuxi-anisetted's provisioned state.json
-        //    so IOPlatformUUID == X-Mme-Device-Id and serial/MLB/MAC are per-device.
+        // 1. Align NAC identity byte-for-byte with unixnu-anisetted's provisioned state.json
+        //    so IOPlatformUUID == X-Mme-Device-Id, IOMACAddress == ROM == ADI hw, and serial/MLB match MacBookPro16,1.
         NSDictionary *st = read_json_dict(state_dir + "/state.json");
         if (st) {
             NSString *devId = [st[@"device_id"] isKindOfClass:NSString.class] ? st[@"device_id"] : nil;
@@ -1375,24 +1388,30 @@ struct NacService {
                 CC_SHA256(seed.data(), (CC_LONG)seed.size(), d);
                 static const char kB34[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
                 static const char kWk[]  = "123456789CDFGHJKLMNPQRSTVW";
-                char yr_ser = (d[0] & 1u) ? 'T' : 'S';
+                char yr_ser = (d[0] & 1u) ? 'C' : 'Z';
                 char wk_ser = kWk[d[1] % 26u];
-                snprintf(id.serial_number, sizeof(id.serial_number), "C02%c%c%c%c%cGTFM",
+                snprintf(id.serial_number, sizeof(id.serial_number), "C02%c%c%c%c%cMD6N",
                          yr_ser, wk_ser,
                          kB34[d[2] % 34u], kB34[d[3] % 34u], kB34[d[4] % 34u]);
-                char yr_mlb = (yr_ser == 'T') ? '7' : '6';
+                char yr_mlb = (yr_ser == 'C') ? '0' : '9';
                 unsigned wk_mlb = 1u + (d[1] % 52u);
-                snprintf(id.mlb, sizeof(id.mlb), "C02%c%02u%c%c%c%c%cGTFM%c%c",
+                snprintf(id.mlb, sizeof(id.mlb), "C02%c%02u%c%c%c%c%cN9PR%c%c",
                          yr_mlb, wk_mlb,
                          kB34[d[5] % 34u], kB34[d[6] % 34u], kB34[d[7] % 34u],
                          kB34[d[8] % 34u], kB34[d[9] % 34u],
                          kB34[d[10] % 34u], kB34[d[11] % 34u]);
-                id.mac_address[0] = 0x3C;
-                id.mac_address[1] = 0x22;
-                id.mac_address[2] = 0xFB;
-                id.mac_address[3] = d[12];
-                id.mac_address[4] = d[13];
-                id.mac_address[5] = d[14];
+                uint8_t parsed_mac[6];
+                if (hwHex.length == 12 && parse_hex_bytes(hwHex.UTF8String, parsed_mac, 6)) {
+                    parsed_mac[0] &= (uint8_t)~0x01u; /* enforce unicast bit 0 == 0 */
+                    memcpy(id.mac_address, parsed_mac, 6);
+                } else {
+                    id.mac_address[0] = 0x3C;
+                    id.mac_address[1] = 0x22;
+                    id.mac_address[2] = 0xFB;
+                    id.mac_address[3] = d[12];
+                    id.mac_address[4] = d[13];
+                    id.mac_address[5] = d[14];
+                }
                 memcpy(id.efi_rom, id.mac_address, sizeof(id.efi_rom));
                 memcpy(id.volume_uuid, d + 16, sizeof(id.volume_uuid));
                 id.volume_uuid[6] = (uint8_t)((id.volume_uuid[6] & 0x0Fu) | 0x40u);
@@ -1533,6 +1552,7 @@ struct NacService {
             engine = nullptr;
             return false;
         }
+        loaded_state_sig = read_current_state_sig();
         os_log_error(g_log, "fuxi-sapd[nac]: Unicorn x86-64 NAC engine ready (AOSKit=%zu B sha256=%{public}.16s model=%{public}s board=%{public}s os=%{public}s uuid=%{public}.8s no_smc=%u src=%{public}s)",
                      buf.size(), sha_hex, id.product_name, id.board_id, id.os_version,
                      id.platform_uuid, (unsigned)((id.flags & FUXI_NAC_FLAG_NO_SMC) != 0u), id_src.c_str());
@@ -1609,6 +1629,16 @@ struct NacService {
     }
 
     bool ensure_session_locked() {
+        if (engine != nullptr) {
+            std::string cur_sig = read_current_state_sig();
+            if (!cur_sig.empty() && cur_sig != loaded_state_sig) {
+                os_log_error(g_log, "fuxi-sapd[nac]: detected state.json identity rotation -> reloading NAC engine");
+                teardown_session_locked();
+                fuxi_nac_engine_destroy(engine);
+                engine = nullptr;
+                cached_cert.clear();
+            }
+        }
         if (!ensure_engine_locked()) return false;
         int64_t now = monotonic_ms();
         if (nac_ctx != 0 && (now - nac_established_ms) < kNacSessionTtlMs) {
@@ -1617,7 +1647,7 @@ struct NacService {
         teardown_session_locked();
 
         int64_t t0 = monotonic_ms();
-        NSString *ciStr = [NSString stringWithUTF8String:client_info.c_str()] ?: @"<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AOSKit/282>";
+        NSString *ciStr = [NSString stringWithUTF8String:client_info.c_str()] ?: @"<MacBookPro16,1> <Mac OS X;26.6;25F84> <com.apple.AOSKit/282>";
 
         if (cached_cert.empty()) {
             NSInteger code = 0;
