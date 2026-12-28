@@ -62,7 +62,7 @@ namespace {
 // The keyboard thread only writes atomics. This service and its event source live for the platform lifetime.
 volatile int gKeyboardAttached = -1;
 IOInterruptEventSource *volatile gKeyboardInbox;
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = 10000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 uint64_t chargeNowMs() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000ULL;}
 void chargeRandom(void *bytes, uint32_t count) {
     uint8_t *p = static_cast<uint8_t *>(bytes);
@@ -91,10 +91,14 @@ class ShengBattery : public IOPMPowerSource {
     ShengChargeAuth auth;
     ShengChargeThermal thermal;
     bool chargeAuthEnabled = true, thermalWriteEnabled = true, thermalRemoveEnabled = false;
-    bool cableKnown = false, usbDisconnected = false;
+    bool cableKnown = false, usbDisconnected = false, lastAdapterVerified = false, lastExternal = false;
     uint32_t cableGeneration = 0;
     uint64_t lastThermalMs = 0, lastChargeSig = ~0ULL, lastTelemetrySig = ~0ULL;
     int32_t peakChargeMa = 0, peakPowerMaxW = 0;
+    uint32_t peakPdAuth = 0;
+    int32_t lastWallAuthState = -1, lastWallAuthResult = 0, lastWallRealType = -1;
+    int32_t lastWallSvid = -1, lastWallPdo2 = -1, lastWallFastchgMode = -1;
+    int32_t lastWallFccMa = -1, lastWallThermalLevel = -1;
     IOTimerEventSource *authTimer = nullptr, *thermalTimer = nullptr;
     uint32_t sdpLimit = 0;
     ShengAdspChannel *channel = nullptr;
@@ -119,12 +123,16 @@ class ShengBattery : public IOPMPowerSource {
         else authTimer->cancelTimeout();
     }
 
+    uint32_t refreshIntervalMs() const {
+        return lastExternal ? kRefreshChgMs : kRefreshMs;
+    }
+
     bool observeCable() {
         uint32_t generation = 0, status = 0;
         if (!chargeAuthEnabled || !qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
         const uint64_t now = chargeNowMs();
         if (!cableKnown || generation != cableGeneration) {
-            cableKnown = true; cableGeneration = generation; usbDisconnected = false;
+            cableKnown = true; cableGeneration = generation; usbDisconnected = false; lastAdapterVerified = false;
             constexpr uint64_t kCableValidMask =
                 (UINT64_C(1) << BmUsbOnline) | (UINT64_C(1) << BmUsbType) | (UINT64_C(1) << BmUsbAdapter) |
                 (UINT64_C(1) << BmRealType) | (UINT64_C(1) << BmUsbLimit) | (UINT64_C(1) << BmUsbMax) |
@@ -137,7 +145,11 @@ class ShengBattery : public IOPMPowerSource {
         }
         const int connected = ((status >> 19) & 1u) && !usbDisconnected;
         const int pd_sink = (((status >> 16) & 7u) == 3u && !((status >> 20) & 1u)) && !isPcUsbDataPort();
-        sheng_charge_auth_observe(&auth, connected, pd_sink ? 6 : 5, now);
+        /* Accept either UCSI PD sink OR firmware RealType PD/DRP/PPS for MiPPS auth (non-PC ports). */
+        const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+        const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
+                          real_type >= 6 && real_type <= 8 && !isPcUsbDataPort();
+        sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
         scheduleAuthTimer(now);
         return true;
     }
@@ -295,6 +307,31 @@ class ShengBattery : public IOPMPowerSource {
         bool peakUpdated = false;
         if (s.external && s.current_ma > peakChargeMa) { peakChargeMa = s.current_ma; peakUpdated = true; }
         if (s.external && powerMax > peakPowerMaxW) { peakPowerMaxW = powerMax; peakUpdated = true; }
+        if (s.external && !isPcUsbDataPort()) {
+            if (pdAuth > peakPdAuth) { peakPdAuth = pdAuth; peakUpdated = true; }
+            if (lastWallAuthState != (int32_t)auth.state || lastWallAuthResult != auth.result ||
+                lastWallRealType != realType || lastWallFccMa != (int32_t)fccMa ||
+                lastWallThermalLevel != thermalLvl) {
+                peakUpdated = true;
+            }
+            lastWallAuthState = (int32_t)auth.state;
+            lastWallAuthResult = auth.result;
+            lastWallRealType = realType;
+            if ((auth.diagnostic_valid >> ChargeAdapterSvid) & 1u) {
+                if (lastWallSvid != auth.diagnostic[ChargeAdapterSvid]) peakUpdated = true;
+                lastWallSvid = auth.diagnostic[ChargeAdapterSvid];
+            }
+            if ((auth.diagnostic_valid >> ChargePdo2) & 1u) {
+                if (lastWallPdo2 != auth.diagnostic[ChargePdo2]) peakUpdated = true;
+                lastWallPdo2 = auth.diagnostic[ChargePdo2];
+            }
+            if ((auth.diagnostic_valid >> ChargeFastMode) & 1u) {
+                if (lastWallFastchgMode != auth.diagnostic[ChargeFastMode]) peakUpdated = true;
+                lastWallFastchgMode = auth.diagnostic[ChargeFastMode];
+            }
+            lastWallFccMa = (int32_t)fccMa;
+            lastWallThermalLevel = thermalLvl;
+        }
         const uint32_t thermalSig = (uint32_t)(thermalLvl > 100 ? (thermalLvl / 100000) : thermalLvl) & 0xffu;
         const uint64_t sig = ((uint64_t)(online & 1) << 0) |
                              ((uint64_t)(usbType & 0xff) << 4) |
@@ -317,7 +354,7 @@ class ShengBattery : public IOPMPowerSource {
                               ((uint64_t)(thermalRemoveEnabled ? 1u : 0u) << 3);
         if (peakUpdated || tsig != lastTelemetrySig) {
             lastTelemetrySig = tsig;
-            if (OSDictionary *tel = OSDictionary::withCapacity(18)) {
+            if (OSDictionary *tel = OSDictionary::withCapacity(28)) {
                 const auto put = [&](const char *k, int64_t v) {
                     OSNumber *n = OSNumber::withNumber((unsigned long long)(int32_t)v, 32);
                     if (n) { tel->setObject(k, n); n->release(); }
@@ -340,6 +377,15 @@ class ShengBattery : public IOPMPowerSource {
                 put("GaugeAuth", gaugeAuth);
                 put("AuthState", auth.state);
                 put("AuthResult", auth.result);
+                put("PeakPdAuth", peakPdAuth);
+                put("LastWallAuthState", lastWallAuthState);
+                put("LastWallAuthResult", lastWallAuthResult);
+                put("LastWallRealType", lastWallRealType);
+                put("LastWallSvid", lastWallSvid);
+                put("LastWallPdo2", lastWallPdo2);
+                put("LastWallFastchgMode", lastWallFastchgMode);
+                put("LastWallFccMa", lastWallFccMa);
+                put("LastWallThermalLevel", lastWallThermalLevel);
                 setProperty("ShengChargeTelemetry", tel);
                 tel->release();
             }
@@ -354,6 +400,10 @@ class ShengBattery : public IOPMPowerSource {
             setExternalChargeCapable(s.external);
             // iPadOS powerd reads AppleRawExternalConnected to allow displayed battery % to rise while charging.
             flag("AppleRawExternalConnected", s.external);
+            if (s.external != lastExternal) {
+                lastExternal = s.external;
+                if (refresh) refresh->setTimeoutMS(refreshIntervalMs());
+            }
         }
         if (s.source_known && s.status_known) setIsCharging(s.charging);
         setAtWarnLevel(s.present && !s.external && s.percent <= 10);
@@ -493,7 +543,7 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 sheng_ct_init(&self->thermal);
                 self->lastThermalMs = 0;
-                self->cableKnown = self->usbDisconnected = false;
+                self->cableKnown = self->usbDisconnected = self->lastAdapterVerified = self->lastExternal = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
             }
@@ -509,7 +559,7 @@ class ShengBattery : public IOPMPowerSource {
                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->pump();
-                self->refresh->setTimeoutMS(kRefreshMs);
+                self->refresh->setTimeoutMS(self->refreshIntervalMs());
             }
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout(); self->thermalTimer->cancelTimeout();
@@ -517,7 +567,7 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 sheng_ct_init(&self->thermal);
                 self->lastThermalMs = 0;
-                self->cableKnown = self->usbDisconnected = false;
+                self->cableKnown = self->usbDisconnected = self->lastAdapterVerified = self->lastExternal = false;
             }
         }
         const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
@@ -546,6 +596,11 @@ class ShengBattery : public IOPMPowerSource {
             }
             if (sheng_charge_auth_receive(&self->auth, data, length, chargeNowMs())) {
                 self->request->cancelTimeout();
+                if (self->auth.adapter_verified && !self->lastAdapterVerified) {
+                    self->lastAdapterVerified = true;
+                    sheng_battmgr_reset_thermal_ack(&self->bm);
+                    sheng_battmgr_refresh(&self->bm, 1);
+                }
                 if (self->auth.state == ChargeDiagnostics && !self->auth.diagnostic_cursor)
                     sheng_battmgr_refresh(&self->bm, 1);
                 self->handle(BmAnswer);
@@ -556,6 +611,7 @@ class ShengBattery : public IOPMPowerSource {
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && ((self->bm.valid >> BmUsbOnline) & 1u)) {
                 self->usbDisconnected = self->bm.value[BmUsbOnline] == 0;
                 if (self->usbDisconnected) {
+                    self->lastAdapterVerified = false;
                     sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
                     self->authTimer->cancelTimeout();
                     sheng_battmgr_reset_thermal_ack(&self->bm);
@@ -580,7 +636,7 @@ class ShengBattery : public IOPMPowerSource {
         if (!self || !self->wasUp) return;
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
-        sender->setTimeoutMS(kRefreshMs);
+        sender->setTimeoutMS(self->refreshIntervalMs());
     }
     static void authAction(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
@@ -606,7 +662,7 @@ public:
         uint32_t thermalWrite = 1;
         PE_parse_boot_argn("charge-thermal-write", &thermalWrite, sizeof thermalWrite);
         thermalWriteEnabled = thermalWrite != 0;
-        uint32_t thermalRemove = 1;
+        uint32_t thermalRemove = 0;
         PE_parse_boot_argn("charge-thermal-remove", &thermalRemove, sizeof thermalRemove);
         thermalRemoveEnabled = thermalRemove != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);

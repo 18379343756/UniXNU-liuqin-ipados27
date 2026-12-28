@@ -16081,6 +16081,70 @@ install_non_sep_biometrics_hooks(void)
  * appstored. A 1.2s main-thread one-shot watchdog guarantees completion fires
  * exactly once so ServicesPaymentUI finishes its native dismissal cleanly.
  */
+static bool
+rw_str_matches_any_ci(const char *s, const char *const *subs, size_t nsubs)
+{
+	if (s == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < nsubs; i++) {
+		if (subs[i] != NULL && strcasestr(s, subs[i]) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+rw_dump_objc_methods_matching(Class cls, const char *tag, const char *const *subs, size_t nsubs, int maxLines)
+{
+	if (cls == Nil) {
+		return;
+	}
+	unsigned int count = 0;
+	Method *methods = class_copyMethodList(cls, &count);
+	if (methods == NULL) {
+		return;
+	}
+	int logged = 0;
+	const char *cname = class_getName(cls);
+	for (unsigned int i = 0; i < count && logged < maxLines; i++) {
+		SEL sel = method_getName(methods[i]);
+		const char *sname = sel_getName(sel);
+		if (rw_str_matches_any_ci(sname, subs, nsubs)) {
+			unsigned int nargs = method_getNumberOfArguments(methods[i]);
+			rw_log("unixnu_auth[%s]: %s -[%s %s] (nargs=%u)\n",
+			    g_proc, tag, cname ? cname : "?", sname ? sname : "?", nargs);
+			logged++;
+		}
+	}
+	free(methods);
+}
+
+static void
+rw_dump_loaded_payment_classes_once(void)
+{
+	static int dumped = 0;
+	if (__atomic_exchange_n(&dumped, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	unsigned int count = 0;
+	Class *classes = objc_copyClassList(&count);
+	if (classes == NULL) {
+		return;
+	}
+	int logged = 0;
+	for (unsigned int i = 0; i < count && logged < 30; i++) {
+		const char *cname = class_getName(classes[i]);
+		if (cname != NULL &&
+		    (strstr(cname, "PaymentSheet") != NULL || strstr(cname, "ServicesPayment") != NULL)) {
+			rw_log("unixnu_auth[%s]: loaded class %s\n", g_proc, cname);
+			logged++;
+		}
+	}
+	free(classes);
+}
+
 static void (*orig_pk_glyph_set_state)(id, SEL, NSInteger, BOOL, void (^)(BOOL));
 static void
 hook_pk_glyph_set_state(id self, SEL _cmd, NSInteger state, BOOL animated, void (^completionHandler)(BOOL))
@@ -16089,6 +16153,52 @@ hook_pk_glyph_set_state(id self, SEL _cmd, NSInteger state, BOOL animated, void 
 	    __atomic_load_n(&orig_pk_glyph_set_state, __ATOMIC_ACQUIRE);
 	rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView setState:%ld animated:%d hasCompletion:%d\n",
 	    (long)state, animated ? 1 : 0, completionHandler != nil ? 1 : 0);
+	if (state == 7) {
+		static int dumped_delegate = 0;
+		if (__atomic_exchange_n(&dumped_delegate, 1, __ATOMIC_ACQ_REL) == 0) {
+			rw_dump_loaded_payment_classes_once();
+			SEL delSel = sel_registerName("delegate");
+			if ([self respondsToSelector:delSel]) {
+				id del = ((id (*)(id, SEL))objc_msgSend)(self, delSel);
+				if (del != nil) {
+					Class dcls = object_getClass(del);
+					rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView delegate class=%s\n",
+					    dcls ? class_getName(dcls) : "nil");
+					static const char *const kDelSubs[] = {
+						"glyph", "finish", "dismiss", "complete", "success", "done", "anim"
+					};
+					rw_dump_objc_methods_matching(dcls, "glyph_delegate", kDelSubs,
+					    sizeof(kDelSubs) / sizeof(kDelSubs[0]), 30);
+				}
+			}
+		}
+		__weak id weakGlyph = self;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500LL * NSEC_PER_MSEC)),
+		    dispatch_get_main_queue(), ^{
+			id glyph = weakGlyph;
+			if (glyph == nil) {
+				return;
+			}
+			SEL winSel = sel_registerName("window");
+			if (![glyph respondsToSelector:winSel]) {
+				return;
+			}
+			id win = ((id (*)(id, SEL))objc_msgSend)(glyph, winSel);
+			if (win == nil) {
+				return;
+			}
+			rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView state=7 still visible after 1500ms -> attempting safe UI dismiss\n");
+			SEL rvcSel = sel_registerName("rootViewController");
+			id rvc = [win respondsToSelector:rvcSel] ? ((id (*)(id, SEL))objc_msgSend)(win, rvcSel) : nil;
+			SEL pvcSel = sel_registerName("presentedViewController");
+			id pvc = (rvc != nil && [rvc respondsToSelector:pvcSel])
+			    ? ((id (*)(id, SEL))objc_msgSend)(rvc, pvcSel) : nil;
+			SEL dismissSel = sel_registerName("dismissViewControllerAnimated:completion:");
+			if (pvc != nil && [rvc respondsToSelector:dismissSel]) {
+				((void (*)(id, SEL, BOOL, void (^)(void)))objc_msgSend)(rvc, dismissSel, YES, nil);
+			}
+		});
+	}
 	if (completionHandler == nil) {
 		if (orig_fn != NULL) {
 			orig_fn(self, _cmd, state, animated, nil);
@@ -16117,49 +16227,220 @@ hook_pk_glyph_set_state(id self, SEL _cmd, NSInteger state, BOOL animated, void 
 	}
 }
 
-static void (*orig_ams_pst_auth)(id, SEL, id, id, id);
-static void
-hook_ams_pst_auth(id self, SEL _cmd, id sheet, id payment, id handler)
+/*
+ * appstored checkmark-hang recovery (Wave 11):
+ * Dynamically discovers & hooks AMSPaymentSheetTask / SPKPaymentSheet
+ * didAuthorizePayment and didFinish/cancel selectors (respecting exact
+ * argument counts via method_getNumberOfArguments). When didAuthorizePayment
+ * fires and native didFinish does not arrive within 2.0s, synthesizes one
+ * atomic didFinish call on AMSPaymentSheetTask (and dismiss/invalidate on the
+ * sheet if supported) so buyProduct #2 starts reliably.
+ */
+struct rw_pending_sheet_slot {
+	void *task_ptr;
+	void *sheet_ptr;
+	uint64_t seq;
+	bool finished;
+};
+static pthread_mutex_t g_pending_sheet_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct rw_pending_sheet_slot g_pending_sheets[8];
+static uint64_t g_pending_sheet_seq = 0;
+
+static SEL g_ams_did_finish_sel = NULL;
+static unsigned int g_ams_did_finish_nargs = 0;
+
+static uint64_t
+rw_pending_sheet_arm(void *task_ptr, void *sheet_ptr)
 {
-	rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask didAuthorizePayment (sheet=%p payment=%p handler=%p)\n",
-	    (__bridge void *)sheet, (__bridge void *)payment, (__bridge void *)handler);
-	void (*orig_fn)(id, SEL, id, id, id) = __atomic_load_n(&orig_ams_pst_auth, __ATOMIC_ACQUIRE);
-	if (orig_fn != NULL) {
-		orig_fn(self, _cmd, sheet, payment, handler);
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	uint64_t seq = ++g_pending_sheet_seq;
+	int slot = (int)(seq & 7u);
+	for (int i = 0; i < 8; i++) {
+		if (g_pending_sheets[i].task_ptr == task_ptr && task_ptr != NULL) {
+			slot = i;
+			break;
+		}
 	}
+	g_pending_sheets[slot].task_ptr = task_ptr;
+	g_pending_sheets[slot].sheet_ptr = sheet_ptr;
+	g_pending_sheets[slot].seq = seq;
+	g_pending_sheets[slot].finished = false;
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+	return seq;
 }
 
-static void (*orig_ams_pst_did_finish)(id, SEL, id);
 static void
-hook_ams_pst_did_finish(id self, SEL _cmd, id sheet)
+rw_pending_sheet_mark_finished(void *obj_a, void *obj_b)
 {
-	rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask paymentSheetDidFinish (sheet=%p)\n",
-	    (__bridge void *)sheet);
-	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ams_pst_did_finish, __ATOMIC_ACQUIRE);
-	if (orig_fn != NULL) {
-		orig_fn(self, _cmd, sheet);
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	for (int i = 0; i < 8; i++) {
+		if (g_pending_sheets[i].seq == 0 || g_pending_sheets[i].finished) {
+			continue;
+		}
+		if ((obj_a != NULL && (g_pending_sheets[i].task_ptr == obj_a || g_pending_sheets[i].sheet_ptr == obj_a)) ||
+		    (obj_b != NULL && (g_pending_sheets[i].task_ptr == obj_b || g_pending_sheets[i].sheet_ptr == obj_b))) {
+			g_pending_sheets[i].finished = true;
+		}
 	}
+	pthread_mutex_unlock(&g_pending_sheet_mu);
 }
 
-static void (*orig_ams_pst_did_finish_err)(id, SEL, id, id);
-static void
-hook_ams_pst_did_finish_err(id self, SEL _cmd, id sheet, id err)
+static bool
+rw_pending_sheet_claim_recovery(uint64_t seq)
 {
-	long ecode = [err isKindOfClass:[NSError class]] ? (long)[(NSError *)err code] : 0L;
-	rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask didFinishWithError (sheet=%p err=%ld)\n",
-	    (__bridge void *)sheet, ecode);
-	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_ams_pst_did_finish_err, __ATOMIC_ACQUIRE);
-	if (orig_fn != NULL) {
-		orig_fn(self, _cmd, sheet, err);
+	bool claimed = false;
+	pthread_mutex_lock(&g_pending_sheet_mu);
+	for (int i = 0; i < 8; i++) {
+		if (g_pending_sheets[i].seq == seq && !g_pending_sheets[i].finished) {
+			g_pending_sheets[i].finished = true;
+			claimed = true;
+			break;
+		}
 	}
+	pthread_mutex_unlock(&g_pending_sheet_mu);
+	return claimed;
+}
+
+static void
+rw_schedule_appstored_checkmark_recovery(id taskObj, id sheetObj, const char *fromSel)
+{
+	if (taskObj == nil) {
+		return;
+	}
+	uint64_t seq = rw_pending_sheet_arm((__bridge void *)taskObj, (__bridge void *)sheetObj);
+	__weak id weakTask = taskObj;
+	__weak id weakSheet = sheetObj;
+	const char *selCopy = fromSel ? fromSel : "?";
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2000LL * NSEC_PER_MSEC)),
+	    dispatch_get_main_queue(), ^{
+		if (!rw_pending_sheet_claim_recovery(seq)) {
+			return;
+		}
+		id task = weakTask;
+		id sheet = weakSheet;
+		if (task == nil) {
+			return;
+		}
+		SEL finSel = __atomic_load_n(&g_ams_did_finish_sel, __ATOMIC_ACQUIRE);
+		unsigned int finNargs = __atomic_load_n(&g_ams_did_finish_nargs, __ATOMIC_ACQUIRE);
+		rw_log("unixnu_auth[appstored]: checkmark hang recovery firing (from=%s fin=%s nargs=%u task=%p sheet=%p)\n",
+		    selCopy, finSel ? sel_getName(finSel) : "none", finNargs,
+		    (__bridge void *)task, (__bridge void *)sheet);
+		if (finSel != NULL && [task respondsToSelector:finSel]) {
+			if (finNargs == 2u) {
+				((void (*)(id, SEL))objc_msgSend)(task, finSel);
+			} else if (finNargs == 3u) {
+				((void (*)(id, SEL, id))objc_msgSend)(task, finSel, sheet);
+			} else if (finNargs == 4u) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(task, finSel, sheet, nil);
+			}
+		}
+		if (sheet != nil) {
+			SEL dismissSel = sel_registerName("dismiss");
+			SEL invalSel = sel_registerName("invalidate");
+			if ([sheet respondsToSelector:dismissSel]) {
+				((void (*)(id, SEL))objc_msgSend)(sheet, dismissSel);
+			} else if ([sheet respondsToSelector:invalSel]) {
+				((void (*)(id, SEL))objc_msgSend)(sheet, invalSel);
+			}
+		}
+	});
+}
+
+static void (*orig_ams_auth_3)(id, SEL, id);
+static void hook_ams_auth_3(id self, SEL _cmd, id a1)
+{
+	rw_log("unixnu_auth[appstored]: AMS didAuthorizePayment(3) %s (self=%p a1=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1);
+	rw_schedule_appstored_checkmark_recovery(self, a1, sel_getName(_cmd));
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ams_auth_3, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1);
+}
+
+static void (*orig_ams_auth_4)(id, SEL, id, id);
+static void hook_ams_auth_4(id self, SEL _cmd, id a1, id a2)
+{
+	rw_log("unixnu_auth[appstored]: AMS didAuthorizePayment(4) %s (self=%p a1=%p a2=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1, (__bridge void *)a2);
+	rw_schedule_appstored_checkmark_recovery(self, a1, sel_getName(_cmd));
+	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_ams_auth_4, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1, a2);
+}
+
+static void (*orig_ams_auth_5)(id, SEL, id, id, id);
+static void hook_ams_auth_5(id self, SEL _cmd, id a1, id a2, id a3)
+{
+	rw_log("unixnu_auth[appstored]: AMS didAuthorizePayment(5) %s (self=%p a1=%p a2=%p a3=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1, (__bridge void *)a2, (__bridge void *)a3);
+	rw_schedule_appstored_checkmark_recovery(self, a1, sel_getName(_cmd));
+	void (*orig_fn)(id, SEL, id, id, id) = __atomic_load_n(&orig_ams_auth_5, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1, a2, a3);
+}
+
+static void (*orig_ams_fin_2)(id, SEL);
+static void hook_ams_fin_2(id self, SEL _cmd)
+{
+	rw_log("unixnu_auth[appstored]: AMS didFinish(2) %s (self=%p)\n", sel_getName(_cmd), (__bridge void *)self);
+	rw_pending_sheet_mark_finished((__bridge void *)self, NULL);
+	void (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ams_fin_2, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd);
+}
+
+static void (*orig_ams_fin_3)(id, SEL, id);
+static void hook_ams_fin_3(id self, SEL _cmd, id a1)
+{
+	rw_log("unixnu_auth[appstored]: AMS didFinish(3) %s (self=%p a1=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1);
+	rw_pending_sheet_mark_finished((__bridge void *)self, (__bridge void *)a1);
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_ams_fin_3, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1);
+}
+
+static void (*orig_ams_fin_4)(id, SEL, id, id);
+static void hook_ams_fin_4(id self, SEL _cmd, id a1, id a2)
+{
+	long ecode = [a2 isKindOfClass:[NSError class]] ? (long)[(NSError *)a2 code] : 0L;
+	rw_log("unixnu_auth[appstored]: AMS didFinish(4) %s (self=%p a1=%p err=%ld)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1, ecode);
+	rw_pending_sheet_mark_finished((__bridge void *)self, (__bridge void *)a1);
+	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_ams_fin_4, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1, a2);
+}
+
+static void (*orig_spk_auth_3)(id, SEL, id);
+static void hook_spk_auth_3(id self, SEL _cmd, id a1)
+{
+	rw_log("unixnu_auth[appstored]: SPK didAuthorizePayment(3) %s (self=%p a1=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1);
+	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_spk_auth_3, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1);
+}
+
+static void (*orig_spk_auth_4)(id, SEL, id, id);
+static void hook_spk_auth_4(id self, SEL _cmd, id a1, id a2)
+{
+	rw_log("unixnu_auth[appstored]: SPK didAuthorizePayment(4) %s (self=%p a1=%p a2=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1, (__bridge void *)a2);
+	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_spk_auth_4, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1, a2);
+}
+
+static void (*orig_spk_auth_5)(id, SEL, id, id, id);
+static void hook_spk_auth_5(id self, SEL _cmd, id a1, id a2, id a3)
+{
+	rw_log("unixnu_auth[appstored]: SPK didAuthorizePayment(5) %s (self=%p a1=%p a2=%p a3=%p)\n",
+	    sel_getName(_cmd), (__bridge void *)self, (__bridge void *)a1, (__bridge void *)a2, (__bridge void *)a3);
+	void (*orig_fn)(id, SEL, id, id, id) = __atomic_load_n(&orig_spk_auth_5, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) orig_fn(self, _cmd, a1, a2, a3);
 }
 
 static void (*orig_spk_did_finish)(id, SEL, id);
 static void
 hook_spk_did_finish(id self, SEL _cmd, id arg)
 {
-	rw_log("unixnu_auth[ServicesPaymentAngel]: SPKPaymentSheet paymentSheetDidFinish (arg=%p)\n",
-	    (__bridge void *)arg);
+	rw_log("unixnu_auth[%s]: SPKPaymentSheet %s (self=%p arg=%p)\n",
+	    g_proc, sel_getName(_cmd), (__bridge void *)self, (__bridge void *)arg);
+	rw_pending_sheet_mark_finished((__bridge void *)self, (__bridge void *)arg);
 	void (*orig_fn)(id, SEL, id) = __atomic_load_n(&orig_spk_did_finish, __ATOMIC_ACQUIRE);
 	if (orig_fn != NULL) {
 		orig_fn(self, _cmd, arg);
@@ -16196,18 +16477,95 @@ hook_st_device_size(id self, SEL _cmd)
 	return sz;
 }
 
+static long long (*orig_st_space_total_bytes)(id, SEL);
+static long long
+hook_st_space_total_bytes(id self, SEL _cmd)
+{
+	long long (*orig_fn)(id, SEL) = __atomic_load_n(&orig_st_space_total_bytes, __ATOMIC_ACQUIRE);
+	long long sz = orig_fn != NULL ? orig_fn(self, _cmd) : 0LL;
+	if (sz > 0LL && sz < 20000000000LL) {
+		unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+		if (fixed > (unsigned long long)sz) {
+			if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+				rw_log("unixnu_auth[Preferences]: STStorageSpace totalBytes %lld -> %llu\n", sz, fixed);
+			}
+			return (long long)fixed;
+		}
+	}
+	return sz;
+}
+
+static NSDictionary *(*orig_fm_fs_attrs)(id, SEL, NSString *, NSError *__autoreleasing *);
+static NSDictionary *
+hook_fm_fs_attrs(id self, SEL _cmd, NSString *path, NSError *__autoreleasing *error)
+{
+	NSDictionary *(*orig_fn)(id, SEL, NSString *, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_fm_fs_attrs, __ATOMIC_ACQUIRE);
+	NSDictionary *attrs = orig_fn != NULL ? orig_fn(self, _cmd, path, error) : nil;
+	if (g_is_preferences && attrs != nil && [path isKindOfClass:[NSString class]] &&
+	    ([path isEqualToString:@"/"] || [path isEqualToString:@"/private/preboot"])) {
+		id szObj = attrs[NSFileSystemSize];
+		if ([szObj isKindOfClass:[NSNumber class]]) {
+			unsigned long long sz = [szObj unsignedLongLongValue];
+			if (sz > 0ULL && sz < 20000000000ULL) {
+				unsigned long long fixed = rw_compute_fixed_total_disk_cap();
+				if (fixed > sz) {
+					NSMutableDictionary *mut = [attrs mutableCopy];
+					mut[NSFileSystemSize] = @(fixed);
+					if (__atomic_fetch_add(&g_disk_usage_fix_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+						rw_log("unixnu_auth[Preferences]: NSFileManager fsSize(%s) %llu -> %llu\n",
+						    path.UTF8String ? path.UTF8String : "?", sz, fixed);
+					}
+					return mut;
+				}
+			}
+		}
+	}
+	return attrs;
+}
+
+static volatile int g_pref_storage_done = 0;
+
+static void
+install_storage_hooks(void)
+{
+	if (!g_is_preferences) {
+		return;
+	}
+	static bool done_fm = false;
+	static bool done_st_mon = false;
+	static bool done_st_space = false;
+	if (!done_fm && objc_getClass("NSFileManager") != Nil) {
+		done_fm = true;
+		if (rw_hook_method("NSFileManager", "attributesOfFileSystemForPath:error:", false,
+		        (IMP)hook_fm_fs_attrs, (IMP *)&orig_fm_fs_attrs)) {
+			rw_log("unixnu_auth[Preferences]: NSFileManager attributesOfFileSystemForPath hook armed\n");
+		}
+	}
+	if (!done_st_mon && objc_getClass("STStorageDiskMonitor") != Nil) {
+		done_st_mon = true;
+		if (rw_hook_method("STStorageDiskMonitor", "deviceSize", false,
+		        (IMP)hook_st_device_size, (IMP *)&orig_st_device_size)) {
+			rw_log("unixnu_auth[Preferences]: STStorageDiskMonitor deviceSize hook armed\n");
+		}
+	}
+	if (!done_st_space && objc_getClass("STStorageSpace") != Nil) {
+		done_st_space = true;
+		if (rw_hook_method("STStorageSpace", "totalBytes", false,
+		        (IMP)hook_st_space_total_bytes, (IMP *)&orig_st_space_total_bytes)) {
+			rw_log("unixnu_auth[Preferences]: STStorageSpace totalBytes hook armed\n");
+		}
+	}
+	if (done_st_mon && done_st_space) {
+		__atomic_store_n(&g_pref_storage_done, 1, __ATOMIC_RELEASE);
+	}
+}
+
 static void
 install_payment_sheet_hooks(void)
 {
 	if (g_is_preferences) {
-		static bool done_st_mon = false;
-		if (!done_st_mon && objc_getClass("STStorageDiskMonitor") != Nil) {
-			done_st_mon = true;
-			if (rw_hook_method("STStorageDiskMonitor", "deviceSize", false,
-			        (IMP)hook_st_device_size, (IMP *)&orig_st_device_size)) {
-				rw_log("unixnu_auth[Preferences]: STStorageDiskMonitor deviceSize hook armed\n");
-			}
-		}
+		install_storage_hooks();
 	}
 	if (g_is_payment_angel) {
 		static bool done_pk_glyph = false;
@@ -16217,7 +16575,7 @@ install_payment_sheet_hooks(void)
 			done_pk_glyph = true;
 			if (rw_hook_method("PKGlyphView", "setState:animated:completionHandler:", false,
 			        (IMP)hook_pk_glyph_set_state, (IMP *)&orig_pk_glyph_set_state)) {
-				rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView 1200ms watchdog armed\n");
+				rw_log("unixnu_auth[ServicesPaymentAngel]: PKGlyphView 1200ms/1500ms watchdog armed\n");
 			}
 		}
 		if (!done_spk_sheet && objc_getClass("SPKPaymentSheet") != Nil) {
@@ -16233,18 +16591,122 @@ install_payment_sheet_hooks(void)
 	}
 	if (g_is_appstored) {
 		static bool done_ams_pst = false;
-		if (!done_ams_pst && objc_getClass("AMSPaymentSheetTask") != Nil) {
+		static bool done_spk_appstored = false;
+		static const char *const kPaySubs[] = {
+			"payment", "sheet", "auth", "finish", "dismiss", "cancel", "complete", "delegate", "angel"
+		};
+		Class amsCls = objc_getClass("AMSPaymentSheetTask");
+		if (!done_ams_pst && amsCls != Nil) {
 			done_ams_pst = true;
+			rw_dump_objc_methods_matching(amsCls, "AMSPaymentSheetTask", kPaySubs,
+			    sizeof(kPaySubs) / sizeof(kPaySubs[0]), 40);
+			unsigned int mcnt = 0;
+			Method *mlist = class_copyMethodList(amsCls, &mcnt);
 			int hooked = 0;
-			hooked += rw_hook_method("AMSPaymentSheetTask", "paymentSheet:didAuthorizePayment:handler:", false,
-			    (IMP)hook_ams_pst_auth, (IMP *)&orig_ams_pst_auth) ? 1 : 0;
-			hooked += rw_hook_method("AMSPaymentSheetTask", "paymentSheetDidFinish:", false,
-			    (IMP)hook_ams_pst_did_finish, (IMP *)&orig_ams_pst_did_finish) ? 1 : 0;
-			hooked += rw_hook_method("AMSPaymentSheetTask", "paymentSheet:didFinishWithError:", false,
-			    (IMP)hook_ams_pst_did_finish_err, (IMP *)&orig_ams_pst_did_finish_err) ? 1 : 0;
-			if (hooked > 0) {
-				rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask diag hooks armed (%d)\n", hooked);
+			bool got_auth3 = false, got_auth4 = false, got_auth5 = false;
+			bool got_fin2 = false, got_fin3 = false, got_fin4 = false;
+			for (int pass = 0; pass < 2 && mlist != NULL; pass++) {
+				for (unsigned int i = 0; i < mcnt; i++) {
+					SEL sel = method_getName(mlist[i]);
+					const char *sname = sel_getName(sel);
+					if (sname == NULL) continue;
+					bool is_ps = (strncmp(sname, "paymentSheet", 12) == 0);
+					if ((pass == 0 && !is_ps) || (pass == 1 && is_ps)) continue;
+					char *rtype = method_copyReturnType(mlist[i]);
+					bool is_void = (rtype != NULL && rtype[0] == 'v');
+					if (rtype != NULL) free(rtype);
+					if (!is_void) continue;
+					unsigned int nargs = method_getNumberOfArguments(mlist[i]);
+					if (strcasestr(sname, "didAuthorizePayment") != NULL &&
+					    strcasestr(sname, "Error") == NULL && strcasestr(sname, "Cancel") == NULL) {
+						if (nargs == 3u && !got_auth3 && rw_hook_method("AMSPaymentSheetTask", sname, false,
+						        (IMP)hook_ams_auth_3, (IMP *)&orig_ams_auth_3)) {
+							got_auth3 = true; hooked++;
+							rw_log("unixnu_auth[appstored]: hooked AMSPaymentSheetTask -[%s] (auth3)\n", sname);
+						} else if (nargs == 4u && !got_auth4 && rw_hook_method("AMSPaymentSheetTask", sname, false,
+						        (IMP)hook_ams_auth_4, (IMP *)&orig_ams_auth_4)) {
+							got_auth4 = true; hooked++;
+							rw_log("unixnu_auth[appstored]: hooked AMSPaymentSheetTask -[%s] (auth4)\n", sname);
+						} else if (nargs == 5u && !got_auth5 && rw_hook_method("AMSPaymentSheetTask", sname, false,
+						        (IMP)hook_ams_auth_5, (IMP *)&orig_ams_auth_5)) {
+							got_auth5 = true; hooked++;
+							rw_log("unixnu_auth[appstored]: hooked AMSPaymentSheetTask -[%s] (auth5)\n", sname);
+						}
+					} else if (strcasestr(sname, "DidFinish") != NULL || strcasestr(sname, "didFinish") != NULL) {
+						bool is_err = (strcasestr(sname, "Error") != NULL);
+						if (nargs == 2u && !got_fin2 && rw_hook_method("AMSPaymentSheetTask", sname, false,
+						        (IMP)hook_ams_fin_2, (IMP *)&orig_ams_fin_2)) {
+							got_fin2 = true; hooked++;
+							if (!is_err && __atomic_load_n(&g_ams_did_finish_sel, __ATOMIC_ACQUIRE) == NULL) {
+								__atomic_store_n(&g_ams_did_finish_nargs, 2u, __ATOMIC_RELEASE);
+								__atomic_store_n(&g_ams_did_finish_sel, sel, __ATOMIC_RELEASE);
+							}
+							rw_log("unixnu_auth[appstored]: hooked AMSPaymentSheetTask -[%s] (fin2)\n", sname);
+						} else if (nargs == 3u && !got_fin3 && rw_hook_method("AMSPaymentSheetTask", sname, false,
+						        (IMP)hook_ams_fin_3, (IMP *)&orig_ams_fin_3)) {
+							got_fin3 = true; hooked++;
+							if (!is_err) {
+								__atomic_store_n(&g_ams_did_finish_nargs, 3u, __ATOMIC_RELEASE);
+								__atomic_store_n(&g_ams_did_finish_sel, sel, __ATOMIC_RELEASE);
+							}
+							rw_log("unixnu_auth[appstored]: hooked AMSPaymentSheetTask -[%s] (fin3)\n", sname);
+						} else if (nargs == 4u && !got_fin4 && rw_hook_method("AMSPaymentSheetTask", sname, false,
+						        (IMP)hook_ams_fin_4, (IMP *)&orig_ams_fin_4)) {
+							got_fin4 = true; hooked++;
+							if (__atomic_load_n(&g_ams_did_finish_sel, __ATOMIC_ACQUIRE) == NULL) {
+								__atomic_store_n(&g_ams_did_finish_nargs, 4u, __ATOMIC_RELEASE);
+								__atomic_store_n(&g_ams_did_finish_sel, sel, __ATOMIC_RELEASE);
+							}
+							rw_log("unixnu_auth[appstored]: hooked AMSPaymentSheetTask -[%s] (fin4)\n", sname);
+						}
+					}
+				}
 			}
+			if (mlist != NULL) free(mlist);
+			rw_log("unixnu_auth[appstored]: AMSPaymentSheetTask dynamic hooks armed (%d, finSel=%s)\n",
+			    hooked, g_ams_did_finish_sel ? sel_getName(g_ams_did_finish_sel) : "none");
+		}
+		Class spkCls = objc_getClass("SPKPaymentSheet");
+		if (!done_spk_appstored && spkCls != Nil) {
+			done_spk_appstored = true;
+			rw_dump_objc_methods_matching(spkCls, "SPKPaymentSheet", kPaySubs,
+			    sizeof(kPaySubs) / sizeof(kPaySubs[0]), 40);
+			unsigned int mcnt = 0;
+			Method *mlist = class_copyMethodList(spkCls, &mcnt);
+			bool got_sa3 = false, got_sa4 = false, got_sa5 = false, got_sfin = false;
+			for (unsigned int i = 0; i < mcnt && mlist != NULL; i++) {
+				SEL sel = method_getName(mlist[i]);
+				const char *sname = sel_getName(sel);
+				if (sname == NULL) continue;
+				char *rtype = method_copyReturnType(mlist[i]);
+				bool is_void = (rtype != NULL && rtype[0] == 'v');
+				if (rtype != NULL) free(rtype);
+				if (!is_void) continue;
+				unsigned int nargs = method_getNumberOfArguments(mlist[i]);
+				if (strcasestr(sname, "didAuthorizePayment") != NULL) {
+					if (nargs == 3u && !got_sa3 && rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_auth_3, (IMP *)&orig_spk_auth_3)) {
+						got_sa3 = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (auth3)\n", sname);
+					} else if (nargs == 4u && !got_sa4 && rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_auth_4, (IMP *)&orig_spk_auth_4)) {
+						got_sa4 = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (auth4)\n", sname);
+					} else if (nargs == 5u && !got_sa5 && rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_auth_5, (IMP *)&orig_spk_auth_5)) {
+						got_sa5 = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (auth5)\n", sname);
+					}
+				} else if (!got_sfin && nargs == 3u &&
+				    (strcasestr(sname, "DidFinish") != NULL || strcasestr(sname, "didFinish") != NULL)) {
+					if (rw_hook_method("SPKPaymentSheet", sname, false,
+					        (IMP)hook_spk_did_finish, (IMP *)&orig_spk_did_finish)) {
+						got_sfin = true;
+						rw_log("unixnu_auth[appstored]: hooked SPKPaymentSheet -[%s] (fin3)\n", sname);
+					}
+				}
+			}
+			if (mlist != NULL) free(mlist);
 		}
 	}
 }
@@ -16266,6 +16728,7 @@ rw_install_all_objc_hooks(void)
 	}
 	if (g_is_preferences) {
 		install_anisette_hooks();
+		install_storage_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
 		return;
 	}
@@ -16373,6 +16836,9 @@ static_assert(RW_STORE_MH_MAGIC_64 == MH_MAGIC_64 &&
 static bool
 rw_store_hooks_complete_for_proc(void)
 {
+	if (g_is_preferences && __atomic_load_n(&g_pref_storage_done, __ATOMIC_ACQUIRE) == 0) {
+		return false;
+	}
 	return !rw_store_should_register_late_hooks_v23(
 	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only, g_is_appstore,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
@@ -16435,6 +16901,16 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	    complete, hdr64->filetype, base != NULL, base);
 	if (!complete && (act & RW_STORE_IMG_ACT_REHOOK) == 0u && base != NULL &&
 	    rw_store_image_wants_rehook_w22(g_is_passd, g_is_preferences, g_is_fp_guard_only, base)) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if (g_is_preferences && __atomic_load_n(&g_pref_storage_done, __ATOMIC_ACQUIRE) == 0 &&
+	    (hdr64->filetype == MH_BUNDLE ||
+	     (base != NULL && (strstr(base, "StorageSettings") != NULL || strstr(base, "Settings") != NULL)))) {
+		act |= RW_STORE_IMG_ACT_REHOOK;
+	}
+	if ((g_is_appstored || g_is_payment_angel) && base != NULL &&
+	    (strstr(base, "ServicesPayment") != NULL || strstr(base, "AppleMediaServices") != NULL ||
+	     strstr(base, "PassKit") != NULL)) {
 		act |= RW_STORE_IMG_ACT_REHOOK;
 	}
 	if ((act & RW_STORE_IMG_ACT_PROBE_VFX) != 0u) {
