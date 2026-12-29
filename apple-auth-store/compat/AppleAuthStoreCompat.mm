@@ -13666,8 +13666,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSMutableDictionary *b2 = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
 			@"guid": effGuid,
+			@"kbsync": kbsyncB64,
 			@"salableAdamId": @(itemId),
-			@"serialNumber": @"0",
+			@"serialNumber": serialB64,
 		}];
 		if (evidStr != nil) {
 			b2[@"externalVersionId"] = evidStr;
@@ -13701,8 +13702,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSMutableDictionary *b3 = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
 			@"guid": effGuid,
+			@"kbsync": kbsyncB64,
 			@"salableAdamId": @(itemId),
-			@"serialNumber": @"0",
+			@"serialNumber": serialB64,
 		}];
 		if (evidStr != nil) {
 			b3[@"appExtVrsId"] = evidStr;
@@ -13734,8 +13736,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSDictionary *b4 = @{
 			@"creditDisplay": @"",
 			@"guid": effGuid,
+			@"kbsync": kbsyncB64,
 			@"salableAdamId": @(itemId),
-			@"serialNumber": @"0",
+			@"serialNumber": serialB64,
 			@"appExtVrsId": evidStr,
 		};
 		NSString *u4 = [NSString stringWithFormat:@"%s?guid=%@", RW_DD_UPDATE_PRODUCT_URL, effGuid];
@@ -14342,18 +14345,6 @@ rw_dd_try_rescue_buy_http500(NSURL *u, id result, id error, void (^origDone)(id,
 		(void)evalCandidate("R0b(MZBuy.IosThinning)", st, r, sigUsed);
 	}
 
-	/* Stage R0c: Native iOS MZBuy without Windows-format kbsync (tests if server 500s on 212B kbsync under iOS UA) */
-	if (bestData == nil && winBuyUA.length > 0) {
-		NSMutableDictionary *b0c = rw_dd_build_cloned_body(
-		    winBuyBody, itemStr, evidStr, effGuid, nil, sessSerialB64, nil, @"-r0c");
-		[b0c removeObjectForKey:@"kbsync"];
-		const char *sigUsed = "none";
-		long st = 0L;
-		NSData *r = rw_dd_post_plist_signed(iosBuyURL, iosHdrs, b0c, false,
-		    RW_DD_SIGN_SHA1_20, nil, &sigUsed, &st);
-		(void)evalCandidate("R0c(MZBuy.IosNoKbsync)", st, r, sigUsed);
-	}
-
 	/* Stage R0d: Native iOS MZBuy with 12-hex store_guid + matching kbsync */
 	if (bestData == nil && winBuyUA.length > 0 && cleanStoreGuid.length > 0 &&
 	    ![cleanStoreGuid isEqualToString:effGuid] && storeKbB64.length > 0 && storeSerialB64.length > 0) {
@@ -14467,13 +14458,14 @@ rw_dd_try_rescue_buy_http500(NSURL *u, id result, id error, void (^origDone)(id,
 		(void)evalCandidate("R3(DownloadDispatch.ent)", st, r, "none");
 	}
 
-	/* Stage R4: DownloadDispatch /r/redownload */
+	/* Stage R4: DownloadDispatch /r/redownload (with paired kbsync so SINF binds to account key) */
 	if (bestData == nil) {
 		NSMutableDictionary *b = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
 			@"guid": effGuid,
+			@"kbsync": sessKbB64,
 			@"salableAdamId": @(itemId),
-			@"serialNumber": @"0",
+			@"serialNumber": sessSerialB64,
 		}];
 		if (evidStr.length > 0) b[@"appExtVrsId"] = evidStr;
 		NSString *u4 = [NSString stringWithFormat:@"%s?guid=%@", RW_DD_REDOWNLOAD_URL, effGuid];
@@ -14506,6 +14498,18 @@ rw_dd_try_rescue_buy_http500(NSURL *u, id result, id error, void (^origDone)(id,
 		long st = 0L;
 		NSData *r = rw_dd_post_plist_ex(u5, h12, b, false, true, &st);
 		(void)evalCandidate("R5(MZFinance.StoreGuid12)", st, r, "sha1_20");
+	}
+
+	/* Stage R6 (last resort): Native iOS MZBuy without kbsync only if all kbsync-bearing stages failed */
+	if (bestData == nil && winBuyUA.length > 0) {
+		NSMutableDictionary *b6 = rw_dd_build_cloned_body(
+		    winBuyBody, itemStr, evidStr, effGuid, nil, sessSerialB64, nil, @"-r6");
+		[b6 removeObjectForKey:@"kbsync"];
+		const char *sigUsed = "none";
+		long st = 0L;
+		NSData *r = rw_dd_post_plist_signed(iosBuyURL, iosHdrs, b6, false,
+		    RW_DD_SIGN_SHA1_20, nil, &sigUsed, &st);
+		(void)evalCandidate("R6(MZBuy.IosNoKbsync)", st, r, sigUsed);
 	}
 
 	if (bestData == nil && fallbackDpData != nil) {

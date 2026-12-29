@@ -2865,16 +2865,18 @@ handle_client(int cfd)
             memset(&st, 0, sizeof(st));
             (void)s_fpdec_mu;
             rw_fpdec_err_t derr = g_fpdec_watcher.decrypt_bundle_sync(bundle_path.c_str(), &st);
-            os_log_error(g_log, "unixnu-anisetted: fpdec bundle=%{public}s err=%{public}s dec=%u clear=%u unm=%u pages=%llu",
+            os_log_error(g_log, "unixnu-anisetted: fpdec bundle=%{public}s err=%{public}s dec=%u clear=%u unm=%u pages=%llu unm_sel=%08x:%08x priv=%u",
                          bundle_path.c_str(), rw_fpdec_err_str(derr),
                          st.binaries_decrypted, st.binaries_already_clear, st.binaries_unmatched,
-                         (unsigned long long)st.pages_decrypted);
-            char jbuf[384];
+                         (unsigned long long)st.pages_decrypted,
+                         st.last_unmatched_user, st.last_unmatched_key, st.last_unmatched_priv_len);
+            char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":%s,\"status\":\"%s\",\"decrypted\":%u,\"clear\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u}",
+                     "{\"ok\":%s,\"status\":\"%s\",\"decrypted\":%u,\"clear\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u,\"unmatched_sel\":\"%08x:%08x\",\"unmatched_priv\":%u}",
                      (derr == RW_FPDEC_OK) ? "true" : "false", rw_fpdec_err_str(derr),
                      st.binaries_decrypted, st.binaries_already_clear, st.binaries_unmatched,
-                     (unsigned long long)st.pages_decrypted, st.errors);
+                     (unsigned long long)st.pages_decrypted, st.errors,
+                     st.last_unmatched_user, st.last_unmatched_key, st.last_unmatched_priv_len);
             send_http_json(cfd, (derr == RW_FPDEC_OK) ? 200 : 500,
                            (derr == RW_FPDEC_OK) ? "OK" : "Internal Server Error", std::string(jbuf));
             close(cfd);
@@ -2888,12 +2890,14 @@ handle_client(int cfd)
             memset(&st, 0, sizeof(st));
             (void)s_scan_mu;
             rw_fpdec_err_t derr = g_fpdec_watcher.scan_installed_sync(&st);
-            char jbuf[384];
+            char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"pages\":%llu,\"errors\":%u}",
+                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u,\"unmatched_sel\":\"%08x:%08x\",\"unmatched_priv\":%u}",
                      (derr == RW_FPDEC_OK) ? "true" : "false",
                      st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
-                     (unsigned long long)st.pages_decrypted, st.errors);
+                     st.binaries_unmatched,
+                     (unsigned long long)st.pages_decrypted, st.errors,
+                     st.last_unmatched_user, st.last_unmatched_key, st.last_unmatched_priv_len);
             send_http_json(cfd, 200, "OK", std::string(jbuf));
             close(cfd);
             return;
@@ -3555,12 +3559,14 @@ fuxi_enroll_handle_client(int cfd)
             os_log_error(g_log, "unixnu-anisetted: fpdec scan err=%{public}s bundles=%u dec_b=%u dec_bin=%u pages=%llu errs=%u",
                          rw_fpdec_err_str(derr), st.bundles_scanned, st.bundles_decrypted,
                          st.binaries_decrypted, (unsigned long long)st.pages_decrypted, st.errors);
-            char jbuf[384];
+            char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"pages\":%llu,\"errors\":%u}",
+                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u,\"unmatched_sel\":\"%08x:%08x\",\"unmatched_priv\":%u}",
                      (derr == RW_FPDEC_OK) ? "true" : "false",
                      st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
-                     (unsigned long long)st.pages_decrypted, st.errors);
+                     st.binaries_unmatched,
+                     (unsigned long long)st.pages_decrypted, st.errors,
+                     st.last_unmatched_user, st.last_unmatched_key, st.last_unmatched_priv_len);
             send_http_json(cfd, 200, "OK", std::string(jbuf));
             close(cfd);
             return;
