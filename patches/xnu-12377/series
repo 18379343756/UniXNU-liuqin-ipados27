@@ -34,3 +34,4 @@ liuqin-slpi-sensors-bridge.patch
 liuqin-image4-txm-stub.patch
 apple-auth-store-inject.patch
 csops-entitlements-teamid.patch
+vm-apple-protect-decrypt-err.patch

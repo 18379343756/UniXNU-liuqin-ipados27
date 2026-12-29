@@ -16757,35 +16757,43 @@ static int g_ne_hook_installed = 0;
 static pthread_mutex_t g_ne_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread int t_in_ne_hook = 0;
 
-static bool
-unixnu_ne_parse_flag_text(const char *buf, size_t len)
+static int
+unixnu_ne_parse_flag_state(const char *buf, size_t len)
 {
-	if (buf == NULL || len == 0u) return false;
+	if (buf == NULL || len == 0u) return 0;
 	size_t i = 0u, n = 0u;
 	char tok[16];
 	while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
 	while (i < len && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n' && buf[i] != '\0') {
-		if (n + 1u >= sizeof(tok)) return false;
+		if (n + 1u >= sizeof(tok)) return 0;
 		tok[n++] = buf[i++];
 	}
 	tok[n] = '\0';
 	while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
-	if (i != len) return false;
-	return strcmp(tok, "1") == 0 || strcmp(tok, "on") == 0 || strcmp(tok, "ON") == 0 ||
-	       strcmp(tok, "true") == 0 || strcmp(tok, "TRUE") == 0 ||
-	       strcmp(tok, "yes") == 0 || strcmp(tok, "YES") == 0;
+	if (i != len) return 0;
+	if (strcmp(tok, "1") == 0 || strcmp(tok, "on") == 0 || strcmp(tok, "ON") == 0 ||
+	    strcmp(tok, "true") == 0 || strcmp(tok, "TRUE") == 0 ||
+	    strcmp(tok, "yes") == 0 || strcmp(tok, "YES") == 0) {
+		return 1;
+	}
+	if (strcmp(tok, "0") == 0 || strcmp(tok, "off") == 0 || strcmp(tok, "OFF") == 0 ||
+	    strcmp(tok, "false") == 0 || strcmp(tok, "FALSE") == 0 ||
+	    strcmp(tok, "no") == 0 || strcmp(tok, "NO") == 0) {
+		return -1;
+	}
+	return 0;
 }
 
-static bool
+static int
 unixnu_ne_read_flag_file(const char *path)
 {
 	int fd = rw_open_retry(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
-	if (fd < 0) return false;
+	if (fd < 0) return 0;
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
 	    (st.st_mode & 0022) != 0 || st.st_size <= 0 || st.st_size > 256) {
 		close(fd);
-		return false;
+		return 0;
 	}
 	char buf[258];
 	ssize_t n;
@@ -16793,9 +16801,9 @@ unixnu_ne_read_flag_file(const char *path)
 		n = read(fd, buf, 256);
 	} while (n < 0 && errno == EINTR);
 	close(fd);
-	if (n <= 0) return false;
+	if (n <= 0) return 0;
 	buf[n] = '\0';
-	return unixnu_ne_parse_flag_text(buf, (size_t)n);
+	return unixnu_ne_parse_flag_state(buf, (size_t)n);
 }
 
 static BOOL
@@ -16811,8 +16819,9 @@ hook_ne_should_prompt_local_auth(id self, SEL _cmd)
 		t_in_ne_hook--;
 		return NO;
 	}
-	if (!unixnu_ne_read_flag_file(UNIXNU_NE_FLAG_PRIMARY) &&
-	    !unixnu_ne_read_flag_file(UNIXNU_NE_FLAG_FALLBACK)) {
+	int f_pri = unixnu_ne_read_flag_file(UNIXNU_NE_FLAG_PRIMARY);
+	int f_fb  = unixnu_ne_read_flag_file(UNIXNU_NE_FLAG_FALLBACK);
+	if (f_pri < 0 || (f_pri == 0 && f_fb < 0)) {
 		t_in_ne_hook--;
 		return YES;
 	}
@@ -16830,6 +16839,7 @@ hook_ne_should_prompt_local_auth(id self, SEL _cmd)
 		return YES;
 	}
 	BOOL skip = NO;
+	long la_err_code = 0;
 	@autoreleasepool {
 		Class la_cls = objc_getClass("LAContext");
 		if (la_cls == Nil) {
@@ -16847,12 +16857,17 @@ hook_ne_should_prompt_local_auth(id self, SEL _cmd)
 				    [laErr.domain isEqualToString:@"com.apple.LocalAuthentication"] &&
 				    (laErr.code == -10 || laErr.code == -1000 || laErr.code == -5)) {
 					skip = YES;
+					la_err_code = (long)laErr.code;
 				}
 				if ([ctx respondsToSelector:sel_registerName("invalidate")]) {
 					((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("invalidate"));
 				}
 			}
 		}
+	}
+	if (skip) {
+		rw_log("unixnu_auth[nehelper]: skipping no-passcode VPN LocalAuth prompt (lock=%d laErr=%ld)\n",
+		    lock_state, la_err_code);
 	}
 	t_in_ne_hook--;
 	return skip ? NO : YES;

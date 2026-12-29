@@ -2946,14 +2946,14 @@ static void waitForDataDisk0 ()
   const bool hasDataSeed = map && (map->getProperty ("PackedRAMDisk") || map->getProperty ("RAMDisk"));
   OSSafeReleaseNULL (map);
   if (!hasDataSeed) return;
-  for (unsigned tick = 0; tick < 250; ++tick) {
+  for (unsigned tick = 0; tick < 300; ++tick) {
     if (bsdDisk0Exists ()) {
-      IOLog ("NativeUfs: Data disk claimed disk0 after %u ms\n", tick * 20u);
+      IOLog ("NativeUfs: Data disk claimed disk0 after %u ms\n", tick * 10u);
       return;
     }
-    IOSleep (20);
+    IOSleep (10);
   }
-  IOLog ("NativeUfs: timed out waiting 5000 ms for Data disk0, publishing root windows anyway\n");
+  IOLog ("NativeUfs: timed out waiting 3000 ms for Data disk0, publishing root windows anyway\n");
 }
 
 static void publishThread (void *, wait_result_t)

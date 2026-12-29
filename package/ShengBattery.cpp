@@ -106,7 +106,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     ShengChargeAuth auth;
     ShengChargeThermal thermal;
-    bool chargeAuthEnabled = true, thermalWriteEnabled = true, thermalRemoveEnabled = true;
+    bool chargeAuthEnabled = true, thermalWriteEnabled = true, thermalRemoveEnabled = false, fccWriteEnabled = false;
     bool cableKnown = false, usbDisconnected = false, lastAdapterVerified = false, lastExternal = false;
     uint32_t cableGeneration = 0;
     uint64_t lastThermalMs = 0, lastChargeSig = ~0ULL, lastTelemetrySig = ~0ULL;
@@ -308,13 +308,15 @@ class ShengBattery : public IOPMPowerSource {
         const bool liftNeeded = s.external && out.thermal_level == 0u &&
             ((bm.valid >> BmThermalLevel) & 1u) && bm.value[BmThermalLevel] > 0 &&
             bm.value[BmThermalLevel] < 6000000 && bm.thermal_acked != 0;
-        const bool fccLiftNeeded = s.external && targetFccUa >= 6000000u &&
+        const bool fccLiftNeeded = fccWriteEnabled && s.external && targetFccUa >= 6000000u &&
             ((bm.valid >> BmChargeCurrent) & 1u) && bm.value[BmChargeCurrent] > 0 &&
             bm.value[BmChargeCurrent] < 6000000 && bm.fcc_acked != targetFccUa;
         const bool trLiftNeeded = thermalRemoveEnabled && s.external && bm.thermal_remove_acked != 1;
         if (out.write_due || liftNeeded || fccLiftNeeded || trLiftNeeded) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
-            sheng_battmgr_set_fcc_ua(&bm, targetFccUa);
+            if (fccWriteEnabled) {
+                sheng_battmgr_set_fcc_ua(&bm, targetFccUa);
+            }
             if (thermalRemoveEnabled) {
                 sheng_battmgr_set_thermal_remove(&bm, s.external ? 1 : 0);
             }
@@ -728,9 +730,12 @@ public:
         uint32_t thermalWrite = 1;
         PE_parse_boot_argn("charge-thermal-write", &thermalWrite, sizeof thermalWrite);
         thermalWriteEnabled = thermalWrite != 0;
-        uint32_t thermalRemove = 1;
+        uint32_t thermalRemove = 0;
         PE_parse_boot_argn("charge-thermal-remove", &thermalRemove, sizeof thermalRemove);
         thermalRemoveEnabled = thermalRemove != 0;
+        uint32_t fccWrite = 0;
+        PE_parse_boot_argn("charge-fcc-write", &fccWrite, sizeof fccWrite);
+        fccWriteEnabled = fccWrite != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;

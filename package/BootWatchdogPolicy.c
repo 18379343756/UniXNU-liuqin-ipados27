@@ -97,7 +97,10 @@ static int append_job(const char **cursor) {
  *cursor=*e?e+1:e;return 0;
 }
 
+extern void unixnu_fairplay_pager_init(void);
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+ unixnu_fairplay_pager_init();
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
  PE_parse_boot_argn("disable-watchdogd",&enabled,sizeof(enabled));
