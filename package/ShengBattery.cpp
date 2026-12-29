@@ -295,18 +295,26 @@ class ShengBattery : public IOPMPowerSource {
         in.max_level = maxLevel;
         ShengCtOutput out = {};
         sheng_ct_step(&thermal, &in, &out);
+        // Clamp target FCC to ADSP's reported BATT_CHG_CTRL_LIM_MAX (when in uA) so we never
+        // send an out-of-range 13.4 A value that liuqin 67W ADSP rejects or clamps.
+        uint32_t maxFccUa = 12200000u;
+        if (((bm.valid >> BmThermalLevelMax) & 1u) &&
+            bm.value[BmThermalLevelMax] >= 1000000 && bm.value[BmThermalLevelMax] <= 13400000) {
+            maxFccUa = (uint32_t)bm.value[BmThermalLevelMax];
+        }
+        const uint32_t targetFccUa = out.fcc_ua > maxFccUa ? maxFccUa : out.fcc_ua;
         // If ADSP is still stuck at its boot thermal/FCC cap (e.g. 2000000 uA) while we want
         // full 67W charging, ensure prop 10 (thermal level), prop 12 (FCC uA), and XM_PROP_THERMAL_REMOVE (0x53) are written.
         const bool liftNeeded = s.external && out.thermal_level == 0u &&
             ((bm.valid >> BmThermalLevel) & 1u) && bm.value[BmThermalLevel] > 0 &&
             bm.value[BmThermalLevel] < 6000000 && bm.thermal_acked != 0;
-        const bool fccLiftNeeded = s.external && out.fcc_ua >= 6000000u &&
+        const bool fccLiftNeeded = s.external && targetFccUa >= 6000000u &&
             ((bm.valid >> BmChargeCurrent) & 1u) && bm.value[BmChargeCurrent] > 0 &&
-            bm.value[BmChargeCurrent] < 6000000 && bm.fcc_acked != out.fcc_ua;
+            bm.value[BmChargeCurrent] < 6000000 && bm.fcc_acked != targetFccUa;
         const bool trLiftNeeded = thermalRemoveEnabled && s.external && bm.thermal_remove_acked != 1;
         if (out.write_due || liftNeeded || fccLiftNeeded || trLiftNeeded) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
-            sheng_battmgr_set_fcc_ua(&bm, out.fcc_ua);
+            sheng_battmgr_set_fcc_ua(&bm, targetFccUa);
             if (thermalRemoveEnabled) {
                 sheng_battmgr_set_thermal_remove(&bm, s.external ? 1 : 0);
             }
@@ -333,7 +341,7 @@ class ShengBattery : public IOPMPowerSource {
         bool peakUpdated = false;
         if (s.external && s.current_ma > peakChargeMa) { peakChargeMa = s.current_ma; peakUpdated = true; }
         if (s.external && powerMax > peakPowerMaxW) { peakPowerMaxW = powerMax; peakUpdated = true; }
-        if (s.external && !isPcUsbDataPort()) {
+        if (s.external && !isPcUsbDataPort() && (realType >= 2 || powerMax > 33 || pdAuth != 0u)) {
             if (pdAuth > peakPdAuth) { peakPdAuth = pdAuth; peakUpdated = true; }
             if (lastWallAuthState != (int32_t)auth.state || lastWallAuthResult != auth.result ||
                 lastWallRealType != realType || lastWallFccMa != (int32_t)fccMa ||
@@ -380,11 +388,18 @@ class ShengBattery : public IOPMPowerSource {
                               ((uint64_t)(thermalRemoveEnabled ? 1u : 0u) << 3);
         if (peakUpdated || tsig != lastTelemetrySig) {
             lastTelemetrySig = tsig;
-            if (OSDictionary *tel = OSDictionary::withCapacity(28)) {
+            if (OSDictionary *tel = OSDictionary::withCapacity(36)) {
                 const auto put = [&](const char *k, int64_t v) {
                     OSNumber *n = OSNumber::withNumber((unsigned long long)(int32_t)v, 32);
                     if (n) { tel->setObject(k, n); n->release(); }
                 };
+                const int thermalMax = ((bm.valid >> BmThermalLevelMax) & 1u) ? bm.value[BmThermalLevelMax] : -1;
+                const int usbLimitMa = ((bm.valid >> BmUsbLimit) & 1u) ? bm.value[BmUsbLimit] / 1000 : -1;
+                const int usbMaxMa = ((bm.valid >> BmUsbMax) & 1u) ? bm.value[BmUsbMax] / 1000 : -1;
+                const int usbMv = ((bm.valid >> BmUsbVoltage) & 1u) ? bm.value[BmUsbVoltage] / 1000 : -1;
+                const int usbMa = ((bm.valid >> BmUsbCurrent) & 1u) ? bm.value[BmUsbCurrent] / 1000 : -1;
+                uint32_t ucsiGen = 0u, ucsiStatus = 0u;
+                if (qcom_ucsi_connection) (void)qcom_ucsi_connection(&ucsiGen, &ucsiStatus);
                 put("Online", online);
                 put("UsbType", usbType);
                 put("RealType", realType);
@@ -400,8 +415,15 @@ class ShengBattery : public IOPMPowerSource {
                 put("PanelBlankSets", bm.blank_sets);
                 put("SleepHold", __atomic_load_n(&native_charger_online_hold, __ATOMIC_ACQUIRE));
                 put("ThermalLevel", thermalLvl);
+                put("ThermalMax", thermalMax);
                 put("ThermalSets", bm.thermal_sets);
                 put("ThermalResult", bm.thermal_result);
+                put("UsbLimitMa", usbLimitMa);
+                put("UsbMaxMa", usbMaxMa);
+                put("UsbMv", usbMv);
+                put("UsbMa", usbMa);
+                put("UcsiGen", (int64_t)ucsiGen);
+                put("UcsiStatus", (int64_t)ucsiStatus);
                 put("PdAuth", pdAuth);
                 put("GaugeAuth", gaugeAuth);
                 put("AuthState", auth.state);
@@ -647,12 +669,15 @@ class ShengBattery : public IOPMPowerSource {
             const bool onlineReply = self->bm.in_flight && self->bm.cursor == BmUsbOnline;
             const int result = sheng_battmgr_receive(&self->bm, data, length);
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && ((self->bm.valid >> BmUsbOnline) & 1u)) {
+                const bool wasDisconnected = self->usbDisconnected;
                 self->usbDisconnected = self->bm.value[BmUsbOnline] == 0;
                 if (self->usbDisconnected) {
-                    self->lastAdapterVerified = false;
-                    sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
-                    self->authTimer->cancelTimeout();
-                    sheng_battmgr_reset_thermal_ack(&self->bm);
+                    if (!wasDisconnected) {
+                        self->lastAdapterVerified = false;
+                        sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
+                        self->authTimer->cancelTimeout();
+                        sheng_battmgr_reset_thermal_ack(&self->bm);
+                    }
                     self->syncSleepHold(true, false);
                 } else {
                     self->syncSleepHold(true, true);

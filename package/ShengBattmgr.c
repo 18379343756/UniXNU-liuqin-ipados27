@@ -167,8 +167,6 @@ void sheng_battmgr_reset_thermal_ack(ShengBattmgr *b)
     b->thermal_tries = 0;
     b->thermal_remove_acked = -1;
     b->thermal_remove_tries = 0;
-    b->blank_acked = -1;
-    b->blank_tries = 0;
     b->fcc_acked = 0u;
     b->fcc_tries = 0;
 }
