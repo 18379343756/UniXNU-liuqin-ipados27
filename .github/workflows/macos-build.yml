@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: liuqin-macos-${{ github.ref }}
+  group: liuqin-macos-${{ github.ref }}-${{ inputs.runner }}
   cancel-in-progress: false
 
 env:
