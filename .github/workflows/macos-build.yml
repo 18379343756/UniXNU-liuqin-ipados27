@@ -54,7 +54,12 @@ jobs:
     steps:
       - name: Select newest Xcode 26 SDK & free disk space
         run: |
-          XCODE_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode-26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -1)
+          XCODE_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode-26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$XCODE_DIR" ]; then
+            echo "Xcode 26 patterns not found; listing /Applications:"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            XCODE_DIR=$(xcode-select -p)
+          fi
           echo "DEVELOPER_DIR=$XCODE_DIR" >> "$GITHUB_ENV"
           echo "Using DEVELOPER_DIR=$XCODE_DIR"
           DEVELOPER_DIR="$XCODE_DIR" xcodebuild -version
@@ -416,8 +421,8 @@ jobs:
 
       - name: Print failure logs inline
         if: failure()
-        working-directory: UniXNU
         run: |
+          cd UniXNU 2>/dev/null || exit 0
           for f in $(find out/liuqin -name '*.log' -o -name 'lto-build.log' | sort); do
             if grep -qE "Undefined symbols|error:|failed|regression" "$f" 2>/dev/null; then
               echo "=== $f (tail) ==="
