@@ -48,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -2782,10 +2783,46 @@ handle_client(int cfd)
                 int afd = open("/private/var/containers/Bundle/Application/.fpdec_armed", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
                 if (afd >= 0) close(afd);
             }
-            char jbuf[256];
+            struct {
+                uint32_t magic;
+                uint32_t version;
+                uint32_t reg_count;
+                uint32_t max_entries;
+                uint64_t total_pages;
+                uint64_t total_rec_bytes;
+                uint64_t hit_attach;
+                uint64_t miss_attach;
+                uint64_t pages_decrypted;
+                uint64_t decrypt_errors;
+                uint64_t idempotent_hits;
+                uint64_t unreg_count;
+            } kst;
+            memset(&kst, 0, sizeof(kst));
+            bool kfp_ok = false;
+            int kfp_errno = 0;
+            int kfd = open(RW_FPDEC_DEFAULT_KERNEL_DEV, O_RDONLY | O_CLOEXEC);
+            if (kfd >= 0) {
+                if (ioctl(kfd, _IOR('F', 4, kst), &kst) == 0 && kst.magic == 0x554E4650u) {
+                    kfp_ok = true;
+                } else {
+                    kfp_errno = errno;
+                }
+                close(kfd);
+            } else {
+                kfp_errno = errno;
+            }
+            char jbuf[512];
             snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":true,\"armed\":%s,\"creds\":%zu,\"cred_dir\":\"%s\"}",
-                     armed ? "true" : "false", creds, RW_FPDEC_DEFAULT_CRED_DIR);
+                     "{\"ok\":true,\"armed\":%s,\"creds\":%zu,\"cred_dir\":\"%s\","
+                     "\"kernel_fp\":%s,\"kfp_errno\":%d,\"kfp_reg\":%u,\"kfp_pages\":%llu,"
+                     "\"kfp_hit\":%llu,\"kfp_miss\":%llu,\"kfp_dec\":%llu,\"kfp_err\":%llu}",
+                     armed ? "true" : "false", creds, RW_FPDEC_DEFAULT_CRED_DIR,
+                     kfp_ok ? "true" : "false", kfp_errno, kst.reg_count,
+                     (unsigned long long)kst.total_pages,
+                     (unsigned long long)kst.hit_attach,
+                     (unsigned long long)kst.miss_attach,
+                     (unsigned long long)kst.pages_decrypted,
+                     (unsigned long long)kst.decrypt_errors);
             send_http_json(cfd, 200, "OK", std::string(jbuf));
             close(cfd);
             return;
@@ -3567,6 +3604,25 @@ fuxi_enroll_server_thread(void *arg)
     return NULL;
 }
 
+extern "C" int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+
+static void
+fuxi_raise_jetsam_limit(void)
+{
+    struct {
+        int32_t memlimit_active;
+        uint32_t memlimit_active_attr;
+        int32_t memlimit_inactive;
+        uint32_t memlimit_inactive_attr;
+    } props = { 512, 0u, 256, 0u };
+    int rc7 = memorystatus_control(7u /* MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES */,
+                                   (int32_t)getpid(), 0u, &props, sizeof(props));
+    int rc6 = memorystatus_control(6u /* MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT */,
+                                   (int32_t)getpid(), 512u, NULL, 0u);
+    os_log_error(g_log, "unixnu-anisetted: raised jetsam limit to 512MB (props_rc=%d task_rc=%d errno=%d)",
+                 rc7, rc6, errno);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3580,6 +3636,7 @@ main(int argc, char **argv)
     (void)sigaction(SIGINT, &sa_term, NULL);
 
     g_log = os_log_create("org.unixnu.anisetted", "daemon");
+    fuxi_raise_jetsam_limit();
 
     uint16_t port = FUXI_ANI_DEFAULT_PORT;
     for (int i = 1; i < argc; i++) {
